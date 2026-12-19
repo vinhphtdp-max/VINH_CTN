@@ -1,0 +1,31 @@
+workflows:
+  ios-unsigned-release:
+    name: Build iOS Unsigned (Sideloadly)
+    max_build_duration: 60
+    environment:
+      flutter: stable
+      xcode: latest
+      cocoapods: default
+    scripts:
+      - name: Get Flutter packages
+        script: flutter pub get
+      - name: Prepare iOS build config
+        script: flutter build ios --release --no-codesign --config-only
+      - name: Build unsigned Runner.app
+        script: |
+          xcodebuild -workspace ios/Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/ios_derived \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+      - name: Package Runner.ipa
+        script: |
+          mkdir -p Payload
+          cp -r build/ios_derived/Build/Products/Release-iphoneos/Runner.app Payload/
+          zip -r Runner.ipa Payload
+    artifacts:
+      - Runner.ipa
