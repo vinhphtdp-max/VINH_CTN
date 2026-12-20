@@ -4,7 +4,10 @@ import 'package:opencv_dart/opencv_dart.dart' as cv;
 import 'package:path_provider/path_provider.dart';
 
 /// Bộ nhận diện phiếu trả lời trắc nghiệm QM 2025 - CV 1239 bằng OpenCV (opencv_dart).
-/// Phiên bản v10 - Đã khóa cứng bộ tọa độ chuẩn trích xuất trực tiếp từ PDF gốc:
+/// Phiên bản v12 - Nhận diện ĐỘNG 4 ô vuông đen theo từng ảnh chụp (Dynamic Corner Markers):
+/// - Tự động dò 4 ô vuông đen định vị (TL, TR, BR, BL) riêng cho từng bài làm của học sinh.
+/// - Có nhánh dự phòng bắt mép giấy rồi quét lại 4 ô vuông đen bên trong (paper_then_4_markers).
+/// - Sau khi nắn phẳng về khung chuẩn 1654 x 2339, áp dụng bộ tọa độ chuẩn từ PDF gốc:
 /// 1. Thu nhỏ ảnh đầu vào (maxInputWidth = 1200px) để tăng tốc độ xử lý trên iPhone.
 /// 2. Nắn phẳng khung phiếu (ưu tiên 4 ô vuông đen -> dự phòng mép giấy paper_then_4_markers)
 ///    về kích thước chuẩn A4 (1654 x 2339).
@@ -134,7 +137,7 @@ class OmrEngine {
         'part2': part2,
         'part3': part3,
         'debugImagePath': debugPath,
-        'detectMode': '$detectMode + v11_exact_pdf_tuned',
+        'detectMode': '$detectMode + v12_dynamic_4_markers',
       };
     } finally {
       src.dispose();
@@ -317,10 +320,10 @@ class OmrEngine {
 
       final rect = cv.boundingRect(cnt);
       final aspect = rect.width / math.max(rect.height, 1);
-      if (aspect < 0.7 || aspect > 1.4) continue;
+      if (aspect < 0.65 || aspect > 1.5) continue;
 
       final extent = area / math.max(rect.width * rect.height, 1);
-      if (extent < 0.65) continue;
+      if (extent < 0.60) continue;
 
       candidates.add(cv.Point2f(
         rect.x + rect.width / 2.0,
