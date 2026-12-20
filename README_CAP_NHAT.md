@@ -1,4 +1,4 @@
-# Gói cập nhật hệ thống Chấm Trắc Nghiệm 1239 (iOS 15.0)
+# Gói cập nhật hệ thống Phần mềm chấm trắc nghiệm (iOS 15.0)
 
 ## Các nội dung đã cập nhật & khắc phục
 1. **Nâng cấp phiên bản iOS lên `15.0`**: Đã cập nhật `platform :ios, '15.0'` và `IPHONEOS_DEPLOYMENT_TARGET = '15.0'` trong `ios/Podfile`.
