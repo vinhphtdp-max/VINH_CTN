@@ -24,8 +24,8 @@ class OmrEngine {
   static const int maxInputWidth = 1200;
 
   // Ngưỡng cho Relative Gap Scoring (thang độ sáng 0..255 sau khi khử bóng và đảo màu)
-  static const double minFloor = 36.0;
-  static const double minGap = 24.0;
+  static const double minFloor = 40.0;
+  static const double minGap = 25.0;
   static const int snapRadiusPx = 6;
 
   static Future<Map<String, dynamic>> recognizeSheet(String imagePath) async {
@@ -137,7 +137,7 @@ class OmrEngine {
         'part2': part2,
         'part3': part3,
         'debugImagePath': debugPath,
-        'detectMode': '$detectMode + v15_live_yellow_green_autocapture',
+        'detectMode': '$detectMode + v16_clahe_contrast_boost',
       };
     } finally {
       src.dispose();
@@ -156,11 +156,20 @@ class OmrEngine {
     final background = cv.morphologyEx(grayImg, cv.MORPH_CLOSE, kernel);
     final normalized = cv.divide(grayImg, background, scale: 255.0);
     final inverted = cv.bitwiseNOT(normalized);
+    // Kéo giãn tương phản tuyến tính 0..255 để nền sạch nhiễu (~0) và vết tô bật sáng rõ
+    final stretched = cv.normalize(
+      inverted,
+      cv.Mat.empty(),
+      alpha: 0,
+      beta: 255,
+      normType: cv.NORM_MINMAX,
+    );
 
     kernel.dispose();
     background.dispose();
     normalized.dispose();
-    return inverted;
+    inverted.dispose();
+    return stretched;
   }
 
   /// Bước 3 & 4: Tự động hít tâm ô tròn (giới hạn +-4 px) và đo cường độ trung bình trên lõi 75% bán kính
@@ -748,15 +757,20 @@ class OmrEngine {
         small = gray.clone();
       }
 
-      blur = cv.gaussianBlur(small, (5, 5), 0);
+      // Tăng độ tương phản cục bộ bằng CLAHE để tách rõ 4 ô vuông đen khỏi nền giấy xám
+      final clahe = cv.createCLAHE(clipLimit: 3.0, tileGridSize: (8, 8));
+      final enhanced = clahe.apply(small);
+      blur = cv.gaussianBlur(enhanced, (5, 5), 0);
       thresh = cv.adaptiveThreshold(
         blur,
         255,
         cv.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv.THRESH_BINARY_INV,
-        21,
-        10,
+        25,
+        12,
       );
+      clahe.dispose();
+      enhanced.dispose();
 
       final corners = _findCornerMarkers(thresh);
       if (corners == null || corners.length != 4) return null;
@@ -828,15 +842,20 @@ class OmrEngine {
         small = rotated.clone();
       }
 
-      blur = cv.gaussianBlur(small, (5, 5), 0);
+      // Tăng độ tương phản cục bộ bằng CLAHE để tách rõ 4 ô vuông đen khỏi nền giấy xám
+      final clahe = cv.createCLAHE(clipLimit: 3.0, tileGridSize: (8, 8));
+      final enhanced = clahe.apply(small);
+      blur = cv.gaussianBlur(enhanced, (5, 5), 0);
       thresh = cv.adaptiveThreshold(
         blur,
         255,
         cv.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv.THRESH_BINARY_INV,
-        21,
-        10,
+        25,
+        12,
       );
+      clahe.dispose();
+      enhanced.dispose();
 
       // Tìm tất cả ứng viên ô vuông đen ở các góc (kể cả khi mới thấy 1..3 ô)
       final (contours, hierarchy) = cv.findContours(
@@ -847,7 +866,7 @@ class OmrEngine {
 
       final int sw = small.cols;
       final int sh = small.rows;
-      final double minArea = (sw * sh) * 0.00018;
+      final double minArea = (sw * sh) * 0.00012;
       final double maxArea = (sw * sh) * 0.018;
 
       final List<cv.Point2f> candidates = [];
