@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import '../services/app_storage.dart';
@@ -60,6 +61,8 @@ class _AnswerKeyScreenState extends State<AnswerKeyScreen> {
       MaterialPageRoute(
         builder: (_) => AnswerKeyPreviewScreen(
           imagePath: picked.path,
+          debugImagePath: scannedData['debugImagePath'] as String?,
+          detectMode: scannedData['detectMode'] as String?,
           initialExamCode: scannedData['examCode'] as String,
           initialSubject: scannedData['subject'] as String,
           initialPart1: Map<String, String>.from(scannedData['part1'] as Map),
@@ -514,6 +517,8 @@ class _ManualAnswerInputScreenState extends State<ManualAnswerInputScreen> {
 /// Bảng hiển thị đáp án sau khi chụp phiếu (hoặc xem lại mã đề) để kiểm tra trước khi lưu
 class AnswerKeyPreviewScreen extends StatefulWidget {
   final String? imagePath;
+  final String? debugImagePath;
+  final String? detectMode;
   final String initialExamCode;
   final String initialSubject;
   final Map<String, String> initialPart1;
@@ -524,6 +529,8 @@ class AnswerKeyPreviewScreen extends StatefulWidget {
   const AnswerKeyPreviewScreen({
     super.key,
     this.imagePath,
+    this.debugImagePath,
+    this.detectMode,
     required this.initialExamCode,
     required this.initialSubject,
     required this.initialPart1,
@@ -630,6 +637,22 @@ class _AnswerKeyPreviewScreenState extends State<AnswerKeyPreviewScreen> {
               ),
             ),
             const SizedBox(height: 16),
+            if (widget.debugImagePath != null && File(widget.debugImagePath!).existsSync()) ...[
+              Text(
+                'Ảnh nắn phẳng kiểm tra (Chế độ: ${widget.detectMode ?? "auto"}):',
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.black54),
+              ),
+              const SizedBox(height: 6),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: Image.file(
+                  File(widget.debugImagePath!),
+                  height: 260,
+                  fit: BoxFit.contain,
+                ),
+              ),
+              const SizedBox(height: 16),
+            ],
             TextField(
               controller: _examCodeController,
               keyboardType: TextInputType.number,

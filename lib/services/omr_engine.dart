@@ -1,19 +1,18 @@
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:opencv_dart/opencv_dart.dart' as cv;
+import 'package:path_provider/path_provider.dart';
 
 /// Bộ nhận diện phiếu trả lời trắc nghiệm QM 2025 - CV 1239 bằng OpenCV (opencv_dart).
-/// Quy trình:
-/// 1. Đọc ảnh -> grayscale -> GaussianBlur -> adaptiveThreshold.
-/// 2. Tìm 4 ô vuông đen định vị ở 4 góc tờ phiếu.
-/// 3. Nắn thẳng phối cảnh (Perspective Transform) về kích thước chuẩn A4 (1654 x 2339).
-/// 4. Đọc độ đậm từng ô tròn (bubble fill ratio) cho Mã đề, SBD, Phần I, Phần II, Phần III.
+/// Quy trình kết hợp 2 bước:
+/// 1. Ưu tiên tìm 4 ô vuông đen định vị ở 4 góc phiếu -> nắn thẳng phối cảnh (Perspective Transform).
+/// 2. Dự phòng khi thiếu góc: Tìm đường viền tứ giác lớn nhất của mép tờ giấy -> nắn phẳng -> quét lại 4 ô vuông đen bên trong.
+/// 3. Xuất ảnh debug (warped) có vẽ sẵn vòng tròn xanh lá tại mọi vị trí đang quét để dễ kiểm tra độ lệch.
 class OmrEngine {
   static const int targetWidth = 1654;
   static const int targetHeight = 2339;
   static const double fillThreshold = 0.34;
 
-  /// Nhận diện phiếu đáp án hoặc phiếu học sinh từ đường dẫn file ảnh.
   static Future<Map<String, dynamic>> recognizeSheet(String imagePath) async {
     final file = File(imagePath);
     if (!await file.exists()) {
@@ -30,6 +29,9 @@ class OmrEngine {
     cv.Mat? thresh;
     cv.Mat? warped;
     cv.Mat? warpedThresh;
+    cv.Mat? debugMat;
+
+    String detectMode = 'resize_fallback';
 
     try {
       gray = cv.cvtColor(src, cv.COLOR_BGR2GRAY);
@@ -43,12 +45,41 @@ class OmrEngine {
         10,
       );
 
-      final corners = _findCornerMarkers(thresh);
+      // Bước 1: Ưu tiên bắt 4 ô vuông đen ở 4 góc trong khung phiếu
+      var corners = _findCornerMarkers(thresh);
       if (corners != null && corners.length == 4) {
         warped = _fourPointWarp(gray, corners, targetWidth, targetHeight);
+        detectMode = '4_markers';
       } else {
-        // Fallback: resize toàn ảnh về kích thước chuẩn nếu không bắt đủ 4 mốc góc
-        warped = cv.resize(gray, (targetWidth, targetHeight));
+        // Bước 2: Dự phòng - Tìm đường viền tứ giác lớn nhất của mép tờ giấy
+        final paperQuad = _findPaperQuad(blur);
+        if (paperQuad != null && paperQuad.length == 4) {
+          final paperWarped = _fourPointWarp(gray, paperQuad, targetWidth, targetHeight);
+          final pBlur = cv.gaussianBlur(paperWarped, (5, 5), 0);
+          final pThresh = cv.adaptiveThreshold(
+            pBlur,
+            255,
+            cv.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv.THRESH_BINARY_INV,
+            21,
+            10,
+          );
+          final innerCorners = _findCornerMarkers(pThresh);
+          if (innerCorners != null && innerCorners.length == 4) {
+            warped = _fourPointWarp(paperWarped, innerCorners, targetWidth, targetHeight);
+            paperWarped.dispose();
+            detectMode = 'paper_then_4_markers';
+          } else {
+            warped = paperWarped;
+            detectMode = 'paper_edge_only';
+          }
+          pBlur.dispose();
+          pThresh.dispose();
+        } else {
+          // Nhánh cuối: resize toàn ảnh về kích thước chuẩn A4
+          warped = cv.resize(gray, (targetWidth, targetHeight));
+          detectMode = 'resize_fallback';
+        }
       }
 
       warpedThresh = cv.adaptiveThreshold(
@@ -60,11 +91,20 @@ class OmrEngine {
         10,
       );
 
-      final examCode = _readExamCode(warpedThresh);
-      final sbd = _readSbd(warpedThresh);
-      final part1 = _readPart1(warpedThresh);
-      final part2 = _readPart2(warpedThresh);
-      final part3 = _readPart3(warpedThresh);
+      // Tạo ảnh debug màu từ ảnh đã nắn phẳng
+      debugMat = cv.cvtColor(warped, cv.COLOR_GRAY2BGR);
+
+      final examCode = _readExamCode(warpedThresh, debugMat);
+      final sbd = _readSbd(warpedThresh, debugMat);
+      final part1 = _readPart1(warpedThresh, debugMat);
+      final part2 = _readPart2(warpedThresh, debugMat);
+      final part3 = _readPart3(warpedThresh, debugMat);
+
+      // Lưu ảnh debug ra thư mục tạm
+      final tempDir = await getTemporaryDirectory();
+      final debugPath =
+          '${tempDir.path}/omr_debug_${DateTime.now().millisecondsSinceEpoch}.jpg';
+      cv.imwrite(debugPath, debugMat);
 
       return {
         'examCode': examCode,
@@ -73,6 +113,8 @@ class OmrEngine {
         'part1': part1,
         'part2': part2,
         'part3': part3,
+        'debugImagePath': debugPath,
+        'detectMode': detectMode,
       };
     } finally {
       src.dispose();
@@ -81,7 +123,46 @@ class OmrEngine {
       thresh?.dispose();
       warped?.dispose();
       warpedThresh?.dispose();
+      debugMat?.dispose();
     }
+  }
+
+  /// Bước 2 dự phòng: Tìm đường viền tứ giác lớn nhất (mép tờ giấy trắng) bằng Canny + approxPolyDP
+  static List<cv.Point2f>? _findPaperQuad(cv.Mat blurGray) {
+    final edges = cv.canny(blurGray, 50, 150);
+    final (contours, hierarchy) = cv.findContours(
+      edges,
+      cv.RETR_EXTERNAL,
+      cv.CHAIN_APPROX_SIMPLE,
+    );
+
+    final double minPaperArea = (blurGray.cols * blurGray.rows) * 0.20;
+    double bestArea = 0;
+    List<cv.Point2f>? bestQuad;
+
+    for (int i = 0; i < contours.length; i++) {
+      final cnt = contours[i];
+      final area = cv.contourArea(cnt);
+      if (area < minPaperArea || area <= bestArea) continue;
+
+      final peri = cv.arcLength(cnt, true);
+      final approx = cv.approxPolyDP(cnt, 0.02 * peri, true);
+      if (approx.length == 4) {
+        final pts = <cv.Point2f>[];
+        for (int j = 0; j < 4; j++) {
+          final p = approx[j];
+          pts.add(cv.Point2f(p.x.toDouble(), p.y.toDouble()));
+        }
+        bestQuad = _orderPoints(pts);
+        bestArea = area;
+      }
+      approx.dispose();
+    }
+
+    contours.dispose();
+    hierarchy.dispose();
+    edges.dispose();
+    return bestQuad;
   }
 
   /// Tìm 4 hình vuông đen lớn ở 4 góc phiếu (TL, TR, BR, BL)
@@ -120,8 +201,11 @@ class OmrEngine {
     hierarchy.dispose();
 
     if (candidates.length < 4) return null;
+    return _orderPoints(candidates);
+  }
 
-    // Chọn 4 điểm cực trị gần 4 góc ảnh nhất (TL, TR, BR, BL)
+  /// Sắp xếp 4 điểm cực trị theo thứ tự TL, TR, BR, BL
+  static List<cv.Point2f> _orderPoints(List<cv.Point2f> candidates) {
     cv.Point2f tl = candidates.first;
     cv.Point2f tr = candidates.first;
     cv.Point2f br = candidates.first;
@@ -180,9 +264,10 @@ class OmrEngine {
     return warped;
   }
 
-  /// Tính tỉ lệ pixel trắng (tương ứng vết tô bút chì/bút mực trên ảnh nhị phân đảo ngược)
+  /// Tính tỉ lệ pixel vết tô và vẽ vòng tròn xanh lá lên ảnh debugMat
   static double _bubbleFillRatio(
     cv.Mat thresh,
+    cv.Mat debugMat,
     double normX,
     double normY, {
     double radiusNorm = 0.0085,
@@ -190,6 +275,9 @@ class OmrEngine {
     final int cx = (normX * thresh.cols).round();
     final int cy = (normY * thresh.rows).round();
     final int r = math.max((radiusNorm * thresh.cols).round(), 4);
+
+    // Vẽ vòng tròn xanh lá (BGR: 0, 255, 0) tại vị trí đang quét
+    cv.circle(debugMat, cv.Point(cx, cy), r, cv.Scalar(0, 255, 0, 255), thickness: 2);
 
     final int x1 = math.max(cx - r, 0);
     final int y1 = math.max(cy - r, 0);
@@ -201,11 +289,18 @@ class OmrEngine {
     final nonZero = cv.countNonZero(roi);
     final total = (x2 - x1) * (y2 - y1);
     roi.dispose();
-    return total > 0 ? nonZero / total : 0.0;
+    final ratio = total > 0 ? nonZero / total : 0.0;
+
+    // Nếu vượt ngưỡng tô -> tô thêm vòng tròn đỏ dày bên trong để dễ thấy ô nào được chọn
+    if (ratio >= fillThreshold) {
+      cv.circle(debugMat, cv.Point(cx, cy), math.max(r - 3, 2), cv.Scalar(0, 0, 255, 255), thickness: 2);
+    }
+
+    return ratio;
   }
 
   /// Đọc 8. Mã đề (4 cột x 10 hàng số 0..9)
-  static String _readExamCode(cv.Mat thresh) {
+  static String _readExamCode(cv.Mat thresh, cv.Mat debugMat) {
     const double startX = 0.858;
     const double stepX = 0.0245;
     const double startY = 0.118;
@@ -218,6 +313,7 @@ class OmrEngine {
       for (int row = 0; row < 10; row++) {
         final ratio = _bubbleFillRatio(
           thresh,
+          debugMat,
           startX + col * stepX,
           startY + row * stepY,
           radiusNorm: 0.0075,
@@ -233,7 +329,7 @@ class OmrEngine {
   }
 
   /// Đọc 7. Số báo danh (8 cột x 10 hàng số 0..9)
-  static String _readSbd(cv.Mat thresh) {
+  static String _readSbd(cv.Mat thresh, cv.Mat debugMat) {
     const double startX = 0.635;
     const double stepX = 0.0238;
     const double startY = 0.118;
@@ -246,6 +342,7 @@ class OmrEngine {
       for (int row = 0; row < 10; row++) {
         final ratio = _bubbleFillRatio(
           thresh,
+          debugMat,
           startX + col * stepX,
           startY + row * stepY,
           radiusNorm: 0.0075,
@@ -261,7 +358,7 @@ class OmrEngine {
   }
 
   /// Đọc PHẦN I (40 câu, 4 block x 10 câu x 4 đáp án A/B/C/D)
-  static Map<String, String> _readPart1(cv.Mat thresh) {
+  static Map<String, String> _readPart1(cv.Mat thresh, cv.Mat debugMat) {
     const List<double> blockStartX = [0.095, 0.320, 0.545, 0.770];
     const double stepX = 0.045;
     const double startY = 0.376;
@@ -278,6 +375,7 @@ class OmrEngine {
         for (int opt = 0; opt < 4; opt++) {
           final ratio = _bubbleFillRatio(
             thresh,
+            debugMat,
             blockStartX[b] + opt * stepX,
             startY + q * stepY,
           );
@@ -295,7 +393,7 @@ class OmrEngine {
   }
 
   /// Đọc PHẦN II (8 câu Đúng / Sai, mỗi câu 4 ý a/b/c/d)
-  static Map<String, String> _readPart2(cv.Mat thresh) {
+  static Map<String, String> _readPart2(cv.Mat thresh, cv.Mat debugMat) {
     const List<double> qStartX = [
       0.088, 0.195,
       0.315, 0.422,
@@ -313,11 +411,13 @@ class OmrEngine {
       for (int item = 0; item < 4; item++) {
         final double dRatio = _bubbleFillRatio(
           thresh,
+          debugMat,
           qStartX[q],
           startY + item * stepY,
         );
         final double sRatio = _bubbleFillRatio(
           thresh,
+          debugMat,
           qStartX[q] + dsOffset,
           startY + item * stepY,
         );
@@ -339,7 +439,7 @@ class OmrEngine {
   }
 
   /// Đọc PHẦN III (6 câu trả lời ngắn, mỗi câu 4 cột)
-  static Map<String, String> _readPart3(cv.Mat thresh) {
+  static Map<String, String> _readPart3(cv.Mat thresh, cv.Mat debugMat) {
     const List<double> qStartX = [0.068, 0.224, 0.380, 0.536, 0.692, 0.848];
     const double colStepX = 0.0255;
     const double startY = 0.785;
@@ -353,10 +453,10 @@ class OmrEngine {
         String? ch;
         double bestRatio = fillThreshold;
 
-        // Hàng dấu chấm/phẩy (riêng cột 1, 2, 3)
         if (col >= 1 && col <= 2) {
           final dotRatio = _bubbleFillRatio(
             thresh,
+            debugMat,
             qStartX[q] + col * colStepX,
             startY - rowStepY,
             radiusNorm: 0.007,
@@ -367,10 +467,10 @@ class OmrEngine {
           }
         }
 
-        // Hàng chữ số 0..9
         for (int digit = 0; digit < 10; digit++) {
           final ratio = _bubbleFillRatio(
             thresh,
+            debugMat,
             qStartX[q] + col * colStepX,
             startY + digit * rowStepY,
             radiusNorm: 0.007,
