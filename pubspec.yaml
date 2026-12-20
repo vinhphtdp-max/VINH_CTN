@@ -1,5 +1,5 @@
-name: cham_tn_1239
-description: "Ung dung cham phieu tra loi trac nghiem mau 1239."
+name: cham_tn_pro
+description: "Ung dung cham phieu tra loi trac nghiem."
 publish_to: 'none'
 version: 1.0.0+1
 
@@ -17,8 +17,6 @@ dependencies:
   excel: ^4.0.6
   path_provider: ^2.1.4
   share_plus: ^10.0.2
-  # Lưu ý: Tạm giữ dấu # nếu chạy demo trên Chrome / Windows Desktop.
-  # Bỏ dấu # trước khi đẩy lên GitHub để Codemagic build iOS có OpenCV:
   opencv_dart: ^1.3.0
 
 dev_dependencies:

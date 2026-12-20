@@ -11,7 +11,7 @@ class ChamTn1239App extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Chấm Trắc Nghiệm 1239',
+      title: 'Phần mềm Chấm Trắc Nghiệm',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorSchemeSeed: Colors.blue,

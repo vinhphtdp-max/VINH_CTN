@@ -11,7 +11,7 @@ class HomeScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Chấm Trắc Nghiệm 1239'),
+        title: const Text('Phần mềm Chấm Trắc Nghiệm'),
         centerTitle: true,
       ),
       body: Padding(
