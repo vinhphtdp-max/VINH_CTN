@@ -23,7 +23,7 @@ class HomeScreen extends StatelessWidget {
               icon: Icons.fact_check_outlined,
               color: Colors.blue,
               title: 'Nhập đáp án',
-              subtitle: 'Chụp ảnh phiếu có đáp án',
+              subtitle: 'Nhập thủ công đáp án hoặc Chụp ảnh phiếu có đáp án',
               onTap: () => Navigator.push(
                 context,
                 MaterialPageRoute(builder: (_) => const AnswerKeyScreen()),

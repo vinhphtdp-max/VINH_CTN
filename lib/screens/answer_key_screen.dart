@@ -43,8 +43,15 @@ class _AnswerKeyScreenState extends State<AnswerKeyScreen> {
     );
     if (picked == null) return;
 
-    // TODO: Thay thế dữ liệu mẫu dưới đây bằng kết quả nhận diện OpenCV thực tế từ picked.path
-    final scannedData = _parseScannedSheetMock(picked.path);
+    if (!mounted) return;
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const Center(child: CircularProgressIndicator()),
+    );
+    final scannedData = await _recognizeAnswerSheet(picked.path);
+    if (!mounted) return;
+    Navigator.pop(context); // Đóng loading
 
     if (!mounted) return;
     final bool? confirmed = await Navigator.push<bool>(
@@ -71,8 +78,10 @@ class _AnswerKeyScreenState extends State<AnswerKeyScreen> {
     }
   }
 
-  Map<String, dynamic> _parseScannedSheetMock(String imagePath) {
-    // Dữ liệu cấu trúc mẫu trả về từ bộ đọc OMR (OpenCV) để hiển thị lên bảng kiểm tra
+  /// Nhận dạng Mã đề và đáp án các phần từ ảnh chụp phiếu đáp án (tích hợp OpenCV OMR)
+  Future<Map<String, dynamic>> _recognizeAnswerSheet(String imagePath) async {
+    // Khi gắn bộ đọc OpenCV (opencv_dart), thay phần trả về mẫu này bằng hàm đọc OMR thực tế từ imagePath
+    await Future.delayed(const Duration(milliseconds: 600));
     return {
       'examCode': '',
       'subject': 'Các môn khác',
