@@ -1,6 +1,7 @@
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import '../services/app_storage.dart';
+import '../services/omr_engine.dart';
 import 'camera_scan_screen.dart';
 
 class AnswerKeyScreen extends StatefulWidget {
@@ -78,17 +79,20 @@ class _AnswerKeyScreenState extends State<AnswerKeyScreen> {
     }
   }
 
-  /// Nhận dạng Mã đề và đáp án các phần từ ảnh chụp phiếu đáp án (tích hợp OpenCV OMR)
+  /// Nhận dạng Mã đề và đáp án các phần từ ảnh chụp phiếu đáp án bằng OpenCV (OmrEngine)
   Future<Map<String, dynamic>> _recognizeAnswerSheet(String imagePath) async {
-    // Khi gắn bộ đọc OpenCV (opencv_dart), thay phần trả về mẫu này bằng hàm đọc OMR thực tế từ imagePath
-    await Future.delayed(const Duration(milliseconds: 600));
-    return {
-      'examCode': '',
-      'subject': 'Các môn khác',
-      'part1': <String, String>{},
-      'part2': <String, String>{},
-      'part3': <String, String>{},
-    };
+    try {
+      return await OmrEngine.recognizeSheet(imagePath);
+    } catch (e) {
+      debugPrint('Lỗi nhận diện OMR: $e');
+      return {
+        'examCode': '',
+        'subject': 'Các môn khác',
+        'part1': <String, String>{},
+        'part2': <String, String>{},
+        'part3': <String, String>{},
+      };
+    }
   }
 
   String _summarizeKey(dynamic item) {
