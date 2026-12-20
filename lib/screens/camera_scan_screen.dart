@@ -17,7 +17,7 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
   bool _isFlashOn = false;
   bool _isProcessingFrame = false;
   DateTime _lastFrameTime = DateTime.fromMillisecondsSinceEpoch(0);
-  List<Offset>? _smoothedCorners; // 4 góc đã làm mượt theo kích thước màn hình
+  List<Offset>? _smoothedCorners; // Các góc đã làm mượt theo kích thước màn hình
 
   @override
   void initState() {
@@ -41,7 +41,6 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
     await _controller!.initialize();
     if (!mounted) return;
 
-    // Bắt đầu luồng khung hình để 4 ô vuông trên màn hình bám theo 4 ô vuông trên bài làm
     try {
       await _controller!.startImageStream(_onCameraFrame);
     } catch (e) {
@@ -57,8 +56,7 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
     if (_isTaking || _isProcessingFrame || !mounted) return;
 
     final now = DateTime.now();
-    // Giới hạn tần suất dò ~120ms/lần để máy chạy mượt, không nóng
-    if (now.difference(_lastFrameTime).inMilliseconds < 120) return;
+    if (now.difference(_lastFrameTime).inMilliseconds < 100) return;
     _lastFrameTime = now;
 
     _isProcessingFrame = true;
@@ -66,7 +64,6 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
       final plane = image.planes.first;
       final size = MediaQuery.of(context).size;
 
-      // Chỉ trích mặt phẳng Y / độ sáng
       List<List<double>>? normCorners;
       if (image.format.group == ImageFormatGroup.yuv420) {
         normCorners = OmrEngine.detectCornersFromYPlane(
@@ -76,35 +73,27 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
           plane.bytesPerRow,
         );
       } else {
-        // Trên iOS (BGRA8888), chuyển nhanh sang grayscale lấy kênh G
-        final int w = image.width;
-        final int h = image.height;
-        final int rowBytes = plane.bytesPerRow;
-        final bytes = plane.bytes;
-        final yBytes = List<int>.filled(w * h, 0);
-        for (int r = 0; r < h; r++) {
-          final rowStart = r * rowBytes;
-          final dstStart = r * w;
-          for (int c = 0; c < w; c++) {
-            yBytes[dstStart + c] = bytes[rowStart + c * 4 + 1];
-          }
-        }
-        normCorners = OmrEngine.detectCornersFromYPlane(yBytes, w, h, w);
+        // Trên iOS (BGRA8888): xử lý trực tiếp bằng OpenCV C++ và tự xoay nếu ngang
+        normCorners = OmrEngine.detectCornersFromBgra(
+          plane.bytes,
+          image.width,
+          image.height,
+          plane.bytesPerRow,
+        );
       }
 
       if (!mounted) return;
 
-      if (normCorners != null && normCorners.length == 4) {
+      if (normCorners != null && normCorners.isNotEmpty) {
         final rawOffsets = normCorners
             .map((p) => Offset(p[0] * size.width, p[1] * size.height))
             .toList();
 
-        if (_smoothedCorners == null || _smoothedCorners!.length != 4) {
+        if (_smoothedCorners == null || _smoothedCorners!.length != rawOffsets.length) {
           _smoothedCorners = rawOffsets;
         } else {
-          // Làm mượt (lerp) để 4 ô vuông di chuyển êm, không rung giật
           const double alpha = 0.45;
-          _smoothedCorners = List<Offset>.generate(4, (i) {
+          _smoothedCorners = List<Offset>.generate(rawOffsets.length, (i) {
             return Offset.lerp(_smoothedCorners![i], rawOffsets[i], alpha)!;
           });
         }
@@ -113,7 +102,7 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
         setState(() => _smoothedCorners = null);
       }
     } catch (e) {
-      debugPrint('Lỗi dò 4 góc trực tiếp: $e');
+      debugPrint('Lỗi dò góc trực tiếp: $e');
     } finally {
       _isProcessingFrame = false;
     }

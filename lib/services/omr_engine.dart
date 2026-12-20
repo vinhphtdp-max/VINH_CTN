@@ -24,8 +24,8 @@ class OmrEngine {
   static const int maxInputWidth = 1200;
 
   // Ngưỡng cho Relative Gap Scoring (thang độ sáng 0..255 sau khi khử bóng và đảo màu)
-  static const double minFloor = 28.0;
-  static const double minGap = 18.0;
+  static const double minFloor = 36.0;
+  static const double minGap = 24.0;
   static const int snapRadiusPx = 6;
 
   static Future<Map<String, dynamic>> recognizeSheet(String imagePath) async {
@@ -137,7 +137,7 @@ class OmrEngine {
         'part2': part2,
         'part3': part3,
         'debugImagePath': debugPath,
-        'detectMode': '$detectMode + v13_live_4_corner_tracking',
+        'detectMode': '$detectMode + v14_bgra_rotate_and_part1_anchor',
       };
     } finally {
       src.dispose();
@@ -491,8 +491,66 @@ class OmrEngine {
     return buffer.toString();
   }
 
-  /// Đọc PHẦN I (40 câu, 4 block x 10 câu x 4 đáp án A/B/C/D) - Tọa độ chuẩn PDF
+  /// Tìm độ lệch cục bộ (dx, dy) dựa vào mốc đen nhỏ ngay đầu PHẦN I
+  static (double, double) _findPart1AnchorOffset(cv.Mat invImg) {
+    // Vùng tìm kiếm dự kiến quanh ô vuông đen nhỏ cạnh block 1 & block 2 (x ~ 0.25..0.29, y ~ 0.32..0.37)
+    final int sx1 = (0.24 * invImg.cols).round();
+    final int sy1 = (0.31 * invImg.rows).round();
+    final int sx2 = (0.30 * invImg.cols).round();
+    final int sy2 = (0.38 * invImg.rows).round();
+    if (sx2 <= sx1 || sy2 <= sy1) return (0.0, 0.0);
+
+    cv.Mat? roi;
+    cv.Mat? bin;
+    try {
+      roi = invImg.region(cv.Rect(sx1, sy1, sx2 - sx1, sy2 - sy1));
+      final (_, th) = cv.threshold(roi, 110, 255, cv.THRESH_BINARY);
+      bin = th;
+      final (contours, hierarchy) = cv.findContours(
+        bin,
+        cv.RETR_EXTERNAL,
+        cv.CHAIN_APPROX_SIMPLE,
+      );
+
+      double bestArea = 0;
+      double? bestCx;
+      double? bestCy;
+      for (int i = 0; i < contours.length; i++) {
+        final cnt = contours[i];
+        final area = cv.contourArea(cnt);
+        if (area < 150 || area > 2500) continue;
+        final rect = cv.boundingRect(cnt);
+        final aspect = rect.width / math.max(rect.height, 1);
+        if (aspect < 0.6 || aspect > 1.5) continue;
+        if (area > bestArea) {
+          bestArea = area;
+          bestCx = (sx1 + rect.x + rect.width / 2.0) / invImg.cols;
+          bestCy = (sy1 + rect.y + rect.height / 2.0) / invImg.rows;
+        }
+      }
+      contours.dispose();
+      hierarchy.dispose();
+
+      if (bestCx != null && bestCy != null) {
+        // Tọa độ lý thuyết của mốc đen nhỏ đầu PHẦN I trên PDF chuẩn
+        const double refX = 0.264;
+        const double refY = 0.344;
+        final double dx = (bestCx - refX).clamp(-0.025, 0.025);
+        final double dy = (bestCy - refY).clamp(-0.025, 0.025);
+        return (dx, dy);
+      }
+    } catch (_) {
+      // Bỏ qua nếu không tìm thấy mốc phụ
+    } finally {
+      roi?.dispose();
+      bin?.dispose();
+    }
+    return (0.0, 0.0);
+  }
+
+  /// Đọc PHẦN I (40 câu, 4 block x 10 câu x 4 đáp án A/B/C/D) - Có bù lệch cục bộ từ mốc đen đầu Phần I
   static Map<String, String> _readPart1(cv.Mat invImg, cv.Mat debugMat) {
+    final (dx, dy) = _findPart1AnchorOffset(invImg);
     const List<double> blockStartX = [0.0879, 0.3230, 0.5575, 0.7930];
     const double stepX = 0.0468;
     const double startY = 0.3705;
@@ -508,8 +566,8 @@ class OmrEngine {
           scores.add(_measureBubbleScore(
             invImg,
             debugMat,
-            blockStartX[b] + opt * stepX,
-            startY + q * stepY,
+            blockStartX[b] + opt * stepX + dx,
+            startY + q * stepY + dy,
           ));
         }
         final chosen = _evaluateSingleChoice(scores, letters);
@@ -519,8 +577,8 @@ class OmrEngine {
             final optIdx = letters.indexOf(chosen);
             _markDebugChoice(
               debugMat,
-              blockStartX[b] + optIdx * stepX,
-              startY + q * stepY,
+              blockStartX[b] + optIdx * stepX + dx,
+              startY + q * stepY + dy,
               false,
             );
           }
@@ -715,6 +773,75 @@ class OmrEngine {
       return null;
     } finally {
       gray?.dispose();
+      small?.dispose();
+      blur?.dispose();
+      thresh?.dispose();
+    }
+  }
+
+  /// Dò nhanh 4 ô vuông đen trực tiếp từ buffer BGRA8888 trên iOS bằng OpenCV C++
+  /// (tự động xoay 90 độ nếu CameraImage trả khung hình ngang).
+  /// Trả về danh sách các điểm chuẩn hóa (0..1) dò được (có thể 1..4 điểm).
+  static List<List<double>> detectCornersFromBgra(
+    dynamic bgraBytes,
+    int width,
+    int height,
+    int bytesPerRow,
+  ) {
+    cv.Mat? bgra;
+    cv.Mat? gray;
+    cv.Mat? rotated;
+    cv.Mat? small;
+    cv.Mat? blur;
+    cv.Mat? thresh;
+
+    try {
+      bgra = cv.Mat.fromList(height, width, cv.MatType.CV_8UC4, bgraBytes);
+      gray = cv.cvtColor(bgra, cv.COLOR_BGRA2GRAY);
+
+      // Nếu iOS trả khung hình ngang (width > height), tự xoay 90 độ theo chiều kim đồng hồ
+      if (gray.cols > gray.rows) {
+        rotated = cv.rotate(gray, cv.ROTATE_90_CLOCKWISE);
+      } else {
+        rotated = gray.clone();
+      }
+
+      const int targetW = 480;
+      if (rotated.cols > targetW) {
+        final scale = targetW / rotated.cols;
+        final newH = (rotated.rows * scale).round();
+        small = cv.resize(rotated, (targetW, newH));
+      } else {
+        small = rotated.clone();
+      }
+
+      blur = cv.gaussianBlur(small, (5, 5), 0);
+      thresh = cv.adaptiveThreshold(
+        blur,
+        255,
+        cv.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv.THRESH_BINARY_INV,
+        21,
+        10,
+      );
+
+      final corners = _findCornerMarkers(thresh);
+      if (corners == null || corners.isEmpty) return [];
+
+      final sw = small.cols.toDouble();
+      final sh = small.rows.toDouble();
+      return corners
+          .map((p) => <double>[
+                (p.x / sw).clamp(0.0, 1.0),
+                (p.y / sh).clamp(0.0, 1.0),
+              ])
+          .toList();
+    } catch (_) {
+      return [];
+    } finally {
+      bgra?.dispose();
+      gray?.dispose();
+      rotated?.dispose();
       small?.dispose();
       blur?.dispose();
       thresh?.dispose();
