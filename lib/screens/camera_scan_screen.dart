@@ -18,8 +18,7 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
   bool _isProcessingFrame = false;
   DateTime _lastFrameTime = DateTime.fromMillisecondsSinceEpoch(0);
   List<Offset>? _smoothedCorners;
-  int _stableLockFrames = 0;
-  static const int _autoCaptureThresholdFrames = 3;
+  bool _isRectLocked = false;
 
   @override
   void initState() {
@@ -66,26 +65,34 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
       final plane = image.planes.first;
       final size = MediaQuery.of(context).size;
 
-      List<List<double>>? normCorners;
+      List<List<double>> normCorners = [];
+      bool isLocked = false;
+
       if (image.format.group == ImageFormatGroup.yuv420) {
-        normCorners = OmrEngine.detectCornersFromYPlane(
+        final detected = OmrEngine.detectCornersFromYPlane(
           plane.bytes,
           image.width,
           image.height,
           plane.bytesPerRow,
         );
+        if (detected != null && detected.length == 4) {
+          normCorners = detected;
+          isLocked = true;
+        }
       } else {
-        normCorners = OmrEngine.detectCornersFromBgra(
+        final res = OmrEngine.detectCornersFromBgra(
           plane.bytes,
           image.width,
           image.height,
           plane.bytesPerRow,
         );
+        normCorners = List<List<double>>.from(res['corners'] as List);
+        isLocked = res['isLocked'] == true;
       }
 
       if (!mounted) return;
 
-      if (normCorners != null && normCorners.isNotEmpty) {
+      if (normCorners.isNotEmpty) {
         final rawOffsets = normCorners
             .map((p) => Offset(p[0] * size.width, p[1] * size.height))
             .toList();
@@ -98,24 +105,13 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
             return Offset.lerp(_smoothedCorners![i], rawOffsets[i], alpha)!;
           });
         }
-
-        if (rawOffsets.length == 4) {
-          _stableLockFrames++;
-        } else {
-          _stableLockFrames = 0;
-        }
-
+        _isRectLocked = isLocked;
         setState(() {});
-
-        // Tự động chụp khi 4 ô vuông xanh lá giữ ổn định đủ _autoCaptureThresholdFrames khung hình
-        if (_stableLockFrames >= _autoCaptureThresholdFrames && !_isTaking) {
-          _takePicture();
-        }
-      } else {
-        _stableLockFrames = 0;
-        if (_smoothedCorners != null) {
-          setState(() => _smoothedCorners = null);
-        }
+      } else if (_smoothedCorners != null || _isRectLocked) {
+        setState(() {
+          _smoothedCorners = null;
+          _isRectLocked = false;
+        });
       }
     } catch (e) {
       debugPrint('Lỗi dò góc trực tiếp: $e');
@@ -161,10 +157,7 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
     } catch (e) {
       debugPrint('Lỗi khi chụp ảnh: $e');
       if (mounted) {
-        setState(() {
-          _isTaking = false;
-          _stableLockFrames = 0;
-        });
+        setState(() => _isTaking = false);
       }
     }
   }
@@ -190,14 +183,18 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
       body: Stack(
         fit: StackFit.expand,
         children: [
-          if (_controller != null && _controller!.value.isInitialized)
-            CameraPreview(_controller!)
-          else
-            const Center(child: CircularProgressIndicator()),
+          // Chạm trực tiếp vào vùng ảnh camera để chụp khi đã căn xong
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _isTaking ? null : _takePicture,
+            child: (_controller != null && _controller!.value.isInitialized)
+                ? CameraPreview(_controller!)
+                : const Center(child: CircularProgressIndicator()),
+          ),
           IgnorePointer(
             child: OmrCameraOverlay(
               detectedCorners: _smoothedCorners,
-              isAutoCapturing: _stableLockFrames >= _autoCaptureThresholdFrames || _isTaking,
+              isRectLocked: _isRectLocked,
             ),
           ),
           Positioned(
@@ -227,7 +224,7 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
             child: Center(
               child: FloatingActionButton.large(
                 onPressed: _isTaking ? null : _takePicture,
-                backgroundColor: Colors.white,
+                backgroundColor: _isRectLocked ? Colors.greenAccent : Colors.white,
                 child: _isTaking
                     ? const CircularProgressIndicator(color: Colors.black)
                     : const Icon(

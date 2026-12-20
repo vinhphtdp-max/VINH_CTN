@@ -137,7 +137,7 @@ class OmrEngine {
         'part2': part2,
         'part3': part3,
         'debugImagePath': debugPath,
-        'detectMode': '$detectMode + v16_clahe_contrast_boost',
+        'detectMode': '$detectMode + v17_strict_rect_manual_capture',
       };
     } finally {
       src.dispose();
@@ -308,7 +308,112 @@ class OmrEngine {
     return bestQuad;
   }
 
-  /// Tìm 4 hình vuông đen lớn ở 4 góc phiếu (TL, TR, BR, BL)
+
+  /// Kiểm tra 4 điểm [TL, TR, BR, BL] có tạo thành hình chữ nhật hợp lệ không
+  /// (loại bỏ tam giác, hình thang hoặc tứ giác bị méo quá mức).
+  static bool _isValidRectangle(List<cv.Point2f> pts) {
+    if (pts.length != 4) return false;
+    final tl = pts[0];
+    final tr = pts[1];
+    final br = pts[2];
+    final bl = pts[3];
+
+    double dist(cv.Point2f a, cv.Point2f b) =>
+        math.sqrt(math.pow(a.x - b.x, 2) + math.pow(a.y - b.y, 2));
+
+    final topW = dist(tl, tr);
+    final botW = dist(bl, br);
+    final leftH = dist(tl, bl);
+    final rightH = dist(tr, br);
+
+    if (topW < 20 || botW < 20 || leftH < 20 || rightH < 20) return false;
+
+    // 1. Hai cạnh đối diện phải gần bằng nhau (chống hình thang / tam giác)
+    final wRatio = topW / botW;
+    final hRatio = leftH / rightH;
+    if (wRatio < 0.78 || wRatio > 1.28) return false;
+    if (hRatio < 0.78 || hRatio > 1.28) return false;
+
+    // 2. Tỉ lệ chiều cao / chiều rộng của khung phiếu chuẩn A4 (~1.41)
+    final avgW = (topW + botW) / 2.0;
+    final avgH = (leftH + rightH) / 2.0;
+    final aspect = avgH / avgW;
+    if (aspect < 1.20 || aspect > 1.65) return false;
+
+    // 3. Cả 4 góc phải gần vuông (72°..108°)
+    double angleDeg(cv.Point2f a, cv.Point2f b, cv.Point2f c) {
+      final v1x = a.x - b.x;
+      final v1y = a.y - b.y;
+      final v2x = c.x - b.x;
+      final v2y = c.y - b.y;
+      final len1 = math.sqrt(v1x * v1x + v1y * v1y);
+      final len2 = math.sqrt(v2x * v2x + v2y * v2y);
+      if (len1 < 1e-6 || len2 < 1e-6) return 0.0;
+      final cosTheta = ((v1x * v2x + v1y * v2y) / (len1 * len2)).clamp(-1.0, 1.0);
+      return math.acos(cosTheta) * 180.0 / math.pi;
+    }
+
+    final aTL = angleDeg(bl, tl, tr);
+    final aTR = angleDeg(tl, tr, br);
+    final aBR = angleDeg(tr, br, bl);
+    final aBL = angleDeg(br, bl, tl);
+
+    for (final ang in [aTL, aTR, aBR, aBL]) {
+      if (ang < 72.0 || ang > 108.0) return false;
+    }
+
+    return true;
+  }
+
+  /// Lọc đúng 4 ô vuông đen lớn nhất nằm ở 4 góc phần tư [TL, TR, BR, BL].
+  /// Trả về bản đồ {pts: List<cv.Point2f>, isLocked: bool}.
+  /// Nếu chưa đủ 4 góc hợp lệ (hình chữ nhật), isLocked = false để màn hình chỉ vẽ ô vàng rời rạc.
+  static (List<cv.Point2f>, bool) _filterCornerMarkersStrict(
+    List<(cv.Point2f, double)> rawCandidates,
+    int imgW,
+    int imgH,
+  ) {
+    if (rawCandidates.isEmpty) return (<cv.Point2f>[], false);
+
+    // Sắp xếp giảm dần theo diện tích để ưu tiên 4 ô vuông đen lớn nhất
+    rawCandidates.sort((a, b) => b.$2.compareTo(a.$2));
+    final double maxArea = rawCandidates.first.$2;
+
+    // Loại bỏ các ô mốc đen nhỏ (nhỏ hơn 55% diện tích ô lớn nhất)
+    final largeOnly = rawCandidates.where((c) => c.$2 >= maxArea * 0.55).toList();
+    if (largeOnly.isEmpty) return (<cv.Point2f>[], false);
+
+    final double midX = imgW / 2.0;
+    final double midY = imgH / 2.0;
+
+    // Chia 4 góc phần tư: mỗi vùng chọn 1 ô vuông đen lớn nhất
+    (cv.Point2f, double)? tl, tr, br, bl;
+    for (final c in largeOnly) {
+      final p = c.$1;
+      if (p.x < midX && p.y < midY) {
+        if (tl == null || c.$2 > tl.$2) tl = c;
+      } else if (p.x >= midX && p.y < midY) {
+        if (tr == null || c.$2 > tr.$2) tr = c;
+      } else if (p.x >= midX && p.y >= midY) {
+        if (br == null || c.$2 > br.$2) br = c;
+      } else {
+        if (bl == null || c.$2 > bl.$2) bl = c;
+      }
+    }
+
+    final found = <cv.Point2f>[];
+    if (tl != null) found.add(tl.$1);
+    if (tr != null) found.add(tr.$1);
+    if (br != null) found.add(br.$1);
+    if (bl != null) found.add(bl.$1);
+
+    if (found.length == 4 && _isValidRectangle(found)) {
+      return (found, true);
+    }
+    return (found, false);
+  }
+
+  /// Tìm 4 hình vuông đen lớn ở 4 góc phiếu (TL, TR, BR, BL) - Đã lọc chặt hình chữ nhật
   static List<cv.Point2f>? _findCornerMarkers(cv.Mat thresh) {
     final (contours, hierarchy) = cv.findContours(
       thresh,
@@ -321,7 +426,7 @@ class OmrEngine {
     final double minArea = (w * h) * 0.00018;
     final double maxArea = (w * h) * 0.015;
 
-    final List<cv.Point2f> candidates = [];
+    final List<(cv.Point2f, double)> candidates = [];
     for (int i = 0; i < contours.length; i++) {
       final cnt = contours[i];
       final area = cv.contourArea(cnt);
@@ -329,22 +434,25 @@ class OmrEngine {
 
       final rect = cv.boundingRect(cnt);
       final aspect = rect.width / math.max(rect.height, 1);
-      if (aspect < 0.65 || aspect > 1.5) continue;
+      if (aspect < 0.70 || aspect > 1.40) continue;
 
       final extent = area / math.max(rect.width * rect.height, 1);
-      if (extent < 0.60) continue;
+      if (extent < 0.65) continue;
 
-      candidates.add(cv.Point2f(
-        rect.x + rect.width / 2.0,
-        rect.y + rect.height / 2.0,
+      candidates.add((
+        cv.Point2f(
+          rect.x + rect.width / 2.0,
+          rect.y + rect.height / 2.0,
+        ),
+        area,
       ));
     }
 
     contours.dispose();
     hierarchy.dispose();
 
-    if (candidates.length < 4) return null;
-    return _orderPoints(candidates);
+    final (pts, isLocked) = _filterCornerMarkersStrict(candidates, w, h);
+    return isLocked ? pts : null;
   }
 
   /// Sắp xếp 4 điểm cực trị theo thứ tự TL, TR, BR, BL
@@ -793,10 +901,11 @@ class OmrEngine {
     }
   }
 
-  /// Dò nhanh các ô vuông đen trực tiếp từ buffer BGRA8888 trên iOS bằng OpenCV C++.
-  /// Đã xử lý cắt padding bytesPerRow != width * 4 và tự xoay 90 độ nếu khung hình ngang.
-  /// Trả về danh sách các điểm chuẩn hóa (0..1) dò được (1..4 điểm) để vẽ ô vuông vàng/xanh di động.
-  static List<List<double>> detectCornersFromBgra(
+  /// Dò nhanh 4 ô vuông đen lớn ở 4 góc từ buffer BGRA8888 trên iOS bằng OpenCV C++.
+  /// Trả về Map gồm:
+  /// - 'corners': List<List<double>> (1..4 điểm chuẩn hóa 0..1)
+  /// - 'isLocked': bool (true CHỈ KHI đủ 4 góc lớn tạo thành hình chữ nhật hợp lệ)
+  static Map<String, dynamic> detectCornersFromBgra(
     dynamic bgraBytes,
     int width,
     int height,
@@ -842,7 +951,6 @@ class OmrEngine {
         small = rotated.clone();
       }
 
-      // Tăng độ tương phản cục bộ bằng CLAHE để tách rõ 4 ô vuông đen khỏi nền giấy xám
       final clahe = cv.createCLAHE(clipLimit: 3.0, tileGridSize: (8, 8));
       final enhanced = clahe.apply(small);
       blur = cv.gaussianBlur(enhanced, (5, 5), 0);
@@ -857,7 +965,6 @@ class OmrEngine {
       clahe.dispose();
       enhanced.dispose();
 
-      // Tìm tất cả ứng viên ô vuông đen ở các góc (kể cả khi mới thấy 1..3 ô)
       final (contours, hierarchy) = cv.findContours(
         thresh,
         cv.RETR_EXTERNAL,
@@ -866,10 +973,10 @@ class OmrEngine {
 
       final int sw = small.cols;
       final int sh = small.rows;
-      final double minArea = (sw * sh) * 0.00012;
+      final double minArea = (sw * sh) * 0.00018;
       final double maxArea = (sw * sh) * 0.018;
 
-      final List<cv.Point2f> candidates = [];
+      final List<(cv.Point2f, double)> candidates = [];
       for (int i = 0; i < contours.length; i++) {
         final cnt = contours[i];
         final area = cv.contourArea(cnt);
@@ -877,33 +984,35 @@ class OmrEngine {
 
         final rect = cv.boundingRect(cnt);
         final aspect = rect.width / math.max(rect.height, 1);
-        if (aspect < 0.65 || aspect > 1.55) continue;
+        if (aspect < 0.70 || aspect > 1.40) continue;
 
         final extent = area / math.max(rect.width * rect.height, 1);
-        if (extent < 0.60) continue;
+        if (extent < 0.65) continue;
 
-        candidates.add(cv.Point2f(
-          rect.x + rect.width / 2.0,
-          rect.y + rect.height / 2.0,
+        candidates.add((
+          cv.Point2f(
+            rect.x + rect.width / 2.0,
+            rect.y + rect.height / 2.0,
+          ),
+          area,
         ));
       }
 
       contours.dispose();
       hierarchy.dispose();
 
-      if (candidates.isEmpty) return [];
-
-      final List<cv.Point2f> resultPts =
-          candidates.length >= 4 ? _orderPoints(candidates) : candidates;
-
-      return resultPts
-          .map((p) => <double>[
-                (p.x / sw).clamp(0.0, 1.0),
-                (p.y / sh).clamp(0.0, 1.0),
-              ])
-          .toList();
+      final (pts, isLocked) = _filterCornerMarkersStrict(candidates, sw, sh);
+      return {
+        'corners': pts
+            .map((p) => <double>[
+                  (p.x / sw).clamp(0.0, 1.0),
+                  (p.y / sh).clamp(0.0, 1.0),
+                ])
+            .toList(),
+        'isLocked': isLocked,
+      };
     } catch (_) {
-      return [];
+      return {'corners': <List<double>>[], 'isLocked': false};
     } finally {
       bgra?.dispose();
       gray?.dispose();

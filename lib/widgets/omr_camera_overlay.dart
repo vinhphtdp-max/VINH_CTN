@@ -3,32 +3,33 @@ import 'package:flutter/material.dart';
 class OmrCameraOverlay extends StatelessWidget {
   final String guideText;
   final List<Offset>? detectedCorners; // 1..4 điểm theo tọa độ màn hình
-  final bool isAutoCapturing;
+  final bool isRectLocked;
 
   const OmrCameraOverlay({
     super.key,
-    this.guideText = 'Đưa 4 ô vuông đen của phiếu vào khung hình',
+    this.guideText = 'Đưa 4 ô vuông đen lớn ở 4 góc phiếu vào khung',
     this.detectedCorners,
-    this.isAutoCapturing = false,
+    this.isRectLocked = false,
   });
 
   @override
   Widget build(BuildContext context) {
     final int count = detectedCorners?.length ?? 0;
-    final bool hasLock = count == 4;
+    final bool hasLock = isRectLocked && count == 4;
     final String displayText = hasLock
-        ? (isAutoCapturing
-            ? 'Đã nhận đủ 4 góc — đang tự động chụp...'
-            : 'Đã bắt đủ 4 góc — giữ yên máy!')
+        ? 'Đã nhận đúng hình chữ nhật — bấm nút hoặc chạm ảnh để chụp!'
         : (count > 0
-            ? 'Đang bám $count/4 ô vuông góc...'
+            ? 'Đang bám $count/4 ô góc lớn (chưa đủ hình chữ nhật)'
             : guideText);
 
     return Stack(
       children: [
         Positioned.fill(
           child: CustomPaint(
-            painter: _OmrGuidePainter(detectedCorners: detectedCorners),
+            painter: _OmrGuidePainter(
+              detectedCorners: detectedCorners,
+              isRectLocked: hasLock,
+            ),
           ),
         ),
         Positioned(
@@ -50,7 +51,7 @@ class OmrCameraOverlay extends StatelessWidget {
               textAlign: TextAlign.center,
               style: const TextStyle(
                 color: Colors.white,
-                fontSize: 14,
+                fontSize: 13.5,
                 fontWeight: FontWeight.w600,
               ),
             ),
@@ -63,15 +64,15 @@ class OmrCameraOverlay extends StatelessWidget {
 
 class _OmrGuidePainter extends CustomPainter {
   final List<Offset>? detectedCorners;
+  final bool isRectLocked;
 
-  _OmrGuidePainter({this.detectedCorners});
+  _OmrGuidePainter({this.detectedCorners, this.isRectLocked = false});
 
   @override
   void paint(Canvas canvas, Size size) {
     final pts = detectedCorners ?? const <Offset>[];
-    final bool hasLock = pts.length == 4;
 
-    if (hasLock) {
+    if (isRectLocked && pts.length == 4) {
       final quadPath = Path()
         ..moveTo(pts[0].dx, pts[0].dy)
         ..lineTo(pts[1].dx, pts[1].dy)
@@ -147,7 +148,7 @@ class _OmrGuidePainter extends CustomPainter {
     canvas.drawLine(frameRect.bottomRight, frameRect.bottomRight + const Offset(-len, 0), cornerPaint);
     canvas.drawLine(frameRect.bottomRight, frameRect.bottomRight + const Offset(0, -len), cornerPaint);
 
-    // Vẽ tức thì các ô vuông màu vàng di động theo những ô vuông đen đã dò được (1..3 góc)
+    // Chưa đủ 4 góc hình chữ nhật: chỉ vẽ các ô vuông vàng rời rạc
     if (pts.isNotEmpty) {
       final yellowFill = Paint()
         ..color = Colors.amberAccent.withValues(alpha: 0.28)
@@ -167,6 +168,7 @@ class _OmrGuidePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _OmrGuidePainter oldDelegate) {
-    return oldDelegate.detectedCorners != detectedCorners;
+    return oldDelegate.detectedCorners != detectedCorners ||
+        oldDelegate.isRectLocked != isRectLocked;
   }
 }
