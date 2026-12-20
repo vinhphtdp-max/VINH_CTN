@@ -137,7 +137,7 @@ class OmrEngine {
         'part2': part2,
         'part3': part3,
         'debugImagePath': debugPath,
-        'detectMode': '$detectMode + v12_dynamic_4_markers',
+        'detectMode': '$detectMode + v13_live_4_corner_tracking',
       };
     } finally {
       src.dispose();
@@ -648,5 +648,76 @@ class OmrEngine {
       }
     }
     return result;
+  }
+
+  /// Dò nhanh 4 ô vuông đen ở 4 góc trực tiếp từ mặt phẳng Y (grayscale) của CameraImage
+  /// phục vụ Live 4-Corner Tracking theo thời gian thực trên màn hình camera.
+  /// Trả về 4 điểm chuẩn hóa (0..1) theo thứ tự [TL, TR, BR, BL], hoặc null nếu chưa bắt đủ 4 góc.
+  static List<List<double>>? detectCornersFromYPlane(
+    dynamic yBytes,
+    int width,
+    int height,
+    int bytesPerRow,
+  ) {
+    cv.Mat? gray;
+    cv.Mat? small;
+    cv.Mat? blur;
+    cv.Mat? thresh;
+
+    try {
+      // Tạo Mat grayscale từ mặt phẳng Y (hỗ trợ trường hợp có padding bytesPerRow > width)
+      if (bytesPerRow == width) {
+        gray = cv.Mat.fromList(height, width, cv.MatType.CV_8UC1, yBytes);
+      } else {
+        final compact = List<int>.filled(width * height, 0);
+        for (int r = 0; r < height; r++) {
+          final srcStart = r * bytesPerRow;
+          final dstStart = r * width;
+          for (int c = 0; c < width; c++) {
+            compact[dstStart + c] = yBytes[srcStart + c];
+          }
+        }
+        gray = cv.Mat.fromList(height, width, cv.MatType.CV_8UC1, compact);
+      }
+
+      // Thu nhỏ để chạy mượt (~480px chiều rộng)
+      const int targetW = 480;
+      if (width > targetW) {
+        final scale = targetW / width;
+        final newH = (height * scale).round();
+        small = cv.resize(gray, (targetW, newH));
+      } else {
+        small = gray.clone();
+      }
+
+      blur = cv.gaussianBlur(small, (5, 5), 0);
+      thresh = cv.adaptiveThreshold(
+        blur,
+        255,
+        cv.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv.THRESH_BINARY_INV,
+        21,
+        10,
+      );
+
+      final corners = _findCornerMarkers(thresh);
+      if (corners == null || corners.length != 4) return null;
+
+      final sw = small.cols.toDouble();
+      final sh = small.rows.toDouble();
+      return corners
+          .map((p) => <double>[
+                (p.x / sw).clamp(0.0, 1.0),
+                (p.y / sh).clamp(0.0, 1.0),
+              ])
+          .toList();
+    } catch (_) {
+      return null;
+    } finally {
+      gray?.dispose();
+      small?.dispose();
+      blur?.dispose();
+      thresh?.dispose();
+    }
   }
 }
