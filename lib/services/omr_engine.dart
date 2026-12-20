@@ -4,16 +4,17 @@ import 'package:opencv_dart/opencv_dart.dart' as cv;
 import 'package:path_provider/path_provider.dart';
 
 /// Bộ nhận diện phiếu trả lời trắc nghiệm QM 2025 - CV 1239 bằng OpenCV (opencv_dart).
-/// Phiên bản v9 - Kiến trúc 5 bước nâng cao (Zone-based OMR):
+/// Phiên bản v10 - Đã khóa cứng bộ tọa độ chuẩn trích xuất trực tiếp từ PDF gốc:
 /// 1. Thu nhỏ ảnh đầu vào (maxInputWidth = 1200px) để tăng tốc độ xử lý trên iPhone.
-/// 2. Nắn phẳng toàn trang (ưu tiên 4 ô vuông đen -> dự phòng mép giấy paper_then_4_markers)
-///    và hỗ trợ chuẩn hóa cục bộ theo từng phân vùng.
+/// 2. Nắn phẳng khung phiếu (ưu tiên 4 ô vuông đen -> dự phòng mép giấy paper_then_4_markers)
+///    về kích thước chuẩn A4 (1654 x 2339).
 /// 3. Khử bóng đổ & chuẩn hóa độ tương phản bằng Morphological Closing (kernel 25x25)
 ///    + divide + đảo ngược màu (nền = 0, nét tô = 0..255).
 /// 4. Tự động hít tâm ô tròn (Local Bubble Snapping) trong phạm vi an toàn +-4 px.
 /// 5. Chấm điểm theo độ chênh lệch tương đối (Relative Gap Scoring):
 ///    đo cường độ trung bình trên lõi 75% bán kính, so sánh S1 > minFloor và S1 - S2 > minGap.
-/// 6. Xuất ảnh debug có vòng tròn xanh lá (và đỏ cho ô được chọn, vàng cho MULTI_MARK).
+/// 6. Bộ tọa độ 612 ô tròn khớp trực tiếp với omr_grid_exact_pdf.png.
+/// 7. Xuất ảnh debug có vòng tròn xanh lá (và đỏ cho ô được chọn, vàng cho MULTI_MARK).
 class OmrEngine {
   static const int targetWidth = 1654;
   static const int targetHeight = 2339;
@@ -112,7 +113,7 @@ class OmrEngine {
       // Tạo ảnh debug màu từ ảnh xám đã nắn phẳng
       debugMat = cv.cvtColor(warpedGray, cv.COLOR_GRAY2BGR);
 
-      // Đọc 4 phân vùng: Header (Mã đề, SBD), Phần I, Phần II, Phần III
+      // Đọc 4 phân vùng với bộ tọa độ chuẩn khóa cứng từ PDF gốc
       final examCode = _readExamCode(invNormalized, debugMat);
       final sbd = _readSbd(invNormalized, debugMat);
       final part1 = _readPart1(invNormalized, debugMat);
@@ -133,7 +134,7 @@ class OmrEngine {
         'part2': part2,
         'part3': part3,
         'debugImagePath': debugPath,
-        'detectMode': '$detectMode + v9_relative_gap',
+        'detectMode': '$detectMode + v10_exact_pdf',
       };
     } finally {
       src.dispose();
@@ -411,12 +412,12 @@ class OmrEngine {
     cv.circle(debugMat, cv.Point(cx, cy), r, color, thickness: 3);
   }
 
-  /// Đọc 8. Mã đề (4 cột x 10 hàng số 0..9)
+  /// Đọc 8. Mã đề thi (4 cột x 10 hàng số 0..9) - Tọa độ chuẩn PDF
   static String _readExamCode(cv.Mat invImg, cv.Mat debugMat) {
-    const double startX = 0.835;
-    const double stepX = 0.0245;
-    const double startY = 0.106;
-    const double stepY = 0.024;
+    const double startX = 0.9066;
+    const double stepX = 0.0217;
+    const double startY = 0.0744;
+    const double stepY = 0.0212;
     final labels = List<String>.generate(10, (i) => '$i');
 
     final buffer = StringBuffer();
@@ -449,12 +450,12 @@ class OmrEngine {
     return buffer.toString();
   }
 
-  /// Đọc 7. Số báo danh (8 cột x 10 hàng số 0..9)
+  /// Đọc 7. Số báo danh (8 cột x 10 hàng số 0..9) - Tọa độ chuẩn PDF (đã bỏ cột chữ số in bên trái)
   static String _readSbd(cv.Mat invImg, cv.Mat debugMat) {
-    const double startX = 0.612;
-    const double stepX = 0.0238;
-    const double startY = 0.106;
-    const double stepY = 0.024;
+    const double startX = 0.6940;
+    const double stepX = 0.0226;
+    const double startY = 0.0744;
+    const double stepY = 0.0212;
     final labels = List<String>.generate(10, (i) => '$i');
 
     final buffer = StringBuffer();
@@ -487,12 +488,12 @@ class OmrEngine {
     return buffer.toString();
   }
 
-  /// Đọc PHẦN I (40 câu, 4 block x 10 câu x 4 đáp án A/B/C/D)
+  /// Đọc PHẦN I (40 câu, 4 block x 10 câu x 4 đáp án A/B/C/D) - Tọa độ chuẩn PDF
   static Map<String, String> _readPart1(cv.Mat invImg, cv.Mat debugMat) {
-    const List<double> blockStartX = [0.068, 0.293, 0.518, 0.743];
-    const double stepX = 0.045;
-    const double startY = 0.368;
-    const double stepY = 0.0205;
+    const List<double> blockStartX = [0.0879, 0.3230, 0.5575, 0.7930];
+    const double stepX = 0.0468;
+    const double startY = 0.3705;
+    const double stepY = 0.0164;
     const List<String> letters = ['A', 'B', 'C', 'D'];
 
     final Map<String, String> result = {};
@@ -526,53 +527,47 @@ class OmrEngine {
     return result;
   }
 
-  /// Đọc PHẦN II (8 câu Đúng / Sai, mỗi câu 4 ý a/b/c/d)
+  /// Đọc PHẦN II (8 câu Đúng / Sai, mỗi câu 4 ý a/b/c/d) - Tọa độ chuẩn PDF
   static Map<String, String> _readPart2(cv.Mat invImg, cv.Mat debugMat) {
-    const List<double> qStartX = [
-      0.063, 0.170,
-      0.290, 0.397,
-      0.520, 0.627,
-      0.747, 0.855,
+    const List<double> dCols = [
+      0.0877, 0.1829,
+      0.3238, 0.4178,
+      0.5580, 0.6536,
+      0.7938, 0.8879,
     ];
-    const double dsOffset = 0.048;
-    const double startY = 0.634;
-    const double stepY = 0.0205;
+    const List<double> sCols = [
+      0.1348, 0.2288,
+      0.3706, 0.4645,
+      0.6049, 0.7004,
+      0.8410, 0.9350,
+    ];
+    const double startY = 0.6082;
+    const double stepY = 0.0162;
 
     final Map<String, String> result = {};
     for (int q = 0; q < 8; q++) {
       final sb = StringBuffer();
       bool hasAnyMark = false;
       for (int item = 0; item < 4; item++) {
-        final double dScore = _measureBubbleScore(
-          invImg,
-          debugMat,
-          qStartX[q],
-          startY + item * stepY,
-        );
-        final double sScore = _measureBubbleScore(
-          invImg,
-          debugMat,
-          qStartX[q] + dsOffset,
-          startY + item * stepY,
-        );
+        final double dX = dCols[q];
+        final double sX = sCols[q];
+        final double y = startY + item * stepY;
+
+        final double dScore = _measureBubbleScore(invImg, debugMat, dX, y);
+        final double sScore = _measureBubbleScore(invImg, debugMat, sX, y);
         final chosen = _evaluateSingleChoice([dScore, sScore], ['D', 'S']);
         if (chosen == 'D') {
           sb.write('D');
           hasAnyMark = true;
-          _markDebugChoice(debugMat, qStartX[q], startY + item * stepY, false);
+          _markDebugChoice(debugMat, dX, y, false);
         } else if (chosen == 'S') {
           sb.write('S');
           hasAnyMark = true;
-          _markDebugChoice(
-            debugMat,
-            qStartX[q] + dsOffset,
-            startY + item * stepY,
-            false,
-          );
+          _markDebugChoice(debugMat, sX, y, false);
         } else if (chosen == '?') {
           sb.write('?');
           hasAnyMark = true;
-          _markDebugChoice(debugMat, qStartX[q], startY + item * stepY, true);
+          _markDebugChoice(debugMat, dX, y, true);
         } else {
           sb.write('-');
         }
@@ -584,34 +579,47 @@ class OmrEngine {
     return result;
   }
 
-  /// Đọc PHẦN III (6 câu trả lời ngắn, mỗi câu 4 cột)
+  /// Đọc PHẦN III (6 câu trả lời ngắn, mỗi câu 4 cột, 12 hàng gồm '-', ',', '0..9') - Tọa độ chuẩn PDF
   static Map<String, String> _readPart3(cv.Mat invImg, cv.Mat debugMat) {
-    const List<double> qStartX = [0.046, 0.202, 0.358, 0.514, 0.670, 0.826];
-    const double colStepX = 0.0255;
-    const double startY = 0.777;
-    const double rowStepY = 0.0175;
+    const List<double> qStartX = [
+      0.0804, 0.2304, 0.3803, 0.5306, 0.6821, 0.8320
+    ];
+    const double colStepX = 0.0325;
+    const List<double> digitYs = [
+      0.7888, 0.8053, 0.8224, 0.8395, 0.8557,
+      0.8723, 0.8895, 0.9057, 0.9233, 0.9404,
+    ];
+    const double minusY = 0.7544;
+    const double dotY = 0.7706;
 
     final Map<String, String> result = {};
     for (int q = 0; q < 6; q++) {
       final sb = StringBuffer();
       bool hasAny = false;
       for (int col = 0; col < 4; col++) {
+        final double x = qStartX[q] + col * colStepX;
         final scores = <double>[];
         final labels = <String>[];
         final coords = <(double, double)>[];
 
-        if (col >= 1 && col <= 2) {
-          final x = qStartX[q] + col * colStepX;
-          final y = startY - rowStepY;
-          scores.add(_measureBubbleScore(invImg, debugMat, x, y, radiusNorm: 0.007));
-          labels.add('.');
-          coords.add((x, y));
+        // Hàng dấu trừ (chỉ cột 0)
+        if (col == 0) {
+          scores.add(_measureBubbleScore(invImg, debugMat, x, minusY, radiusNorm: 0.0072));
+          labels.add('-');
+          coords.add((x, minusY));
         }
 
+        // Hàng dấu phẩy/chấm (cột 1 và cột 2)
+        if (col == 1 || col == 2) {
+          scores.add(_measureBubbleScore(invImg, debugMat, x, dotY, radiusNorm: 0.0072));
+          labels.add('.');
+          coords.add((x, dotY));
+        }
+
+        // 10 hàng chữ số 0..9
         for (int digit = 0; digit < 10; digit++) {
-          final x = qStartX[q] + col * colStepX;
-          final y = startY + digit * rowStepY;
-          scores.add(_measureBubbleScore(invImg, debugMat, x, y, radiusNorm: 0.007));
+          final y = digitYs[digit];
+          scores.add(_measureBubbleScore(invImg, debugMat, x, y, radiusNorm: 0.0072));
           labels.add('$digit');
           coords.add((x, y));
         }
@@ -627,7 +635,7 @@ class OmrEngine {
               coords[idx].$1,
               coords[idx].$2,
               false,
-              radiusNorm: 0.007,
+              radiusNorm: 0.0072,
             );
           }
         }
