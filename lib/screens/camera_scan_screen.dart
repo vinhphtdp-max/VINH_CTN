@@ -17,7 +17,9 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
   bool _isFlashOn = false;
   bool _isProcessingFrame = false;
   DateTime _lastFrameTime = DateTime.fromMillisecondsSinceEpoch(0);
-  List<Offset>? _smoothedCorners; // Các góc đã làm mượt theo kích thước màn hình
+  List<Offset>? _smoothedCorners;
+  int _stableLockFrames = 0;
+  static const int _autoCaptureThresholdFrames = 3;
 
   @override
   void initState() {
@@ -73,7 +75,6 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
           plane.bytesPerRow,
         );
       } else {
-        // Trên iOS (BGRA8888): xử lý trực tiếp bằng OpenCV C++ và tự xoay nếu ngang
         normCorners = OmrEngine.detectCornersFromBgra(
           plane.bytes,
           image.width,
@@ -92,14 +93,29 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
         if (_smoothedCorners == null || _smoothedCorners!.length != rawOffsets.length) {
           _smoothedCorners = rawOffsets;
         } else {
-          const double alpha = 0.45;
+          const double alpha = 0.50;
           _smoothedCorners = List<Offset>.generate(rawOffsets.length, (i) {
             return Offset.lerp(_smoothedCorners![i], rawOffsets[i], alpha)!;
           });
         }
+
+        if (rawOffsets.length == 4) {
+          _stableLockFrames++;
+        } else {
+          _stableLockFrames = 0;
+        }
+
         setState(() {});
-      } else if (_smoothedCorners != null) {
-        setState(() => _smoothedCorners = null);
+
+        // Tự động chụp khi 4 ô vuông xanh lá giữ ổn định đủ _autoCaptureThresholdFrames khung hình
+        if (_stableLockFrames >= _autoCaptureThresholdFrames && !_isTaking) {
+          _takePicture();
+        }
+      } else {
+        _stableLockFrames = 0;
+        if (_smoothedCorners != null) {
+          setState(() => _smoothedCorners = null);
+        }
       }
     } catch (e) {
       debugPrint('Lỗi dò góc trực tiếp: $e');
@@ -145,7 +161,10 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
     } catch (e) {
       debugPrint('Lỗi khi chụp ảnh: $e');
       if (mounted) {
-        setState(() => _isTaking = false);
+        setState(() {
+          _isTaking = false;
+          _stableLockFrames = 0;
+        });
       }
     }
   }
@@ -176,7 +195,10 @@ class _CameraScanScreenState extends State<CameraScanScreen> {
           else
             const Center(child: CircularProgressIndicator()),
           IgnorePointer(
-            child: OmrCameraOverlay(detectedCorners: _smoothedCorners),
+            child: OmrCameraOverlay(
+              detectedCorners: _smoothedCorners,
+              isAutoCapturing: _stableLockFrames >= _autoCaptureThresholdFrames || _isTaking,
+            ),
           ),
           Positioned(
             top: 44,

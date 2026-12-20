@@ -2,20 +2,27 @@ import 'package:flutter/material.dart';
 
 class OmrCameraOverlay extends StatelessWidget {
   final String guideText;
-  final List<Offset>? detectedCorners; // 4 điểm [TL, TR, BR, BL] theo tọa độ màn hình
+  final List<Offset>? detectedCorners; // 1..4 điểm theo tọa độ màn hình
+  final bool isAutoCapturing;
 
   const OmrCameraOverlay({
     super.key,
-    this.guideText = 'Căn 4 ô vuông đen của phiếu vào 4 góc khung',
+    this.guideText = 'Đưa 4 ô vuông đen của phiếu vào khung hình',
     this.detectedCorners,
+    this.isAutoCapturing = false,
   });
 
   @override
   Widget build(BuildContext context) {
-    final bool hasLock = detectedCorners != null && detectedCorners!.length == 4;
+    final int count = detectedCorners?.length ?? 0;
+    final bool hasLock = count == 4;
     final String displayText = hasLock
-        ? 'Đã bắt đủ 4 góc — bấm chụp để chấm!'
-        : guideText;
+        ? (isAutoCapturing
+            ? 'Đã nhận đủ 4 góc — đang tự động chụp...'
+            : 'Đã bắt đủ 4 góc — giữ yên máy!')
+        : (count > 0
+            ? 'Đang bám $count/4 ô vuông góc...'
+            : guideText);
 
     return Stack(
       children: [
@@ -32,8 +39,10 @@ class OmrCameraOverlay extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
             decoration: BoxDecoration(
               color: hasLock
-                  ? Colors.green.withValues(alpha: 0.85)
-                  : Colors.black54,
+                  ? Colors.green.withValues(alpha: 0.90)
+                  : (count > 0
+                      ? Colors.amber.shade800.withValues(alpha: 0.85)
+                      : Colors.black54),
               borderRadius: BorderRadius.circular(20),
             ),
             child: Text(
@@ -59,10 +68,10 @@ class _OmrGuidePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final bool hasLock = detectedCorners != null && detectedCorners!.length == 4;
+    final pts = detectedCorners ?? const <Offset>[];
+    final bool hasLock = pts.length == 4;
 
     if (hasLock) {
-      final pts = detectedCorners!;
       final quadPath = Path()
         ..moveTo(pts[0].dx, pts[0].dy)
         ..lineTo(pts[1].dx, pts[1].dy)
@@ -70,32 +79,29 @@ class _OmrGuidePainter extends CustomPainter {
         ..lineTo(pts[3].dx, pts[3].dy)
         ..close();
 
-      // Làm mờ nhẹ vùng ngoài tứ giác phiếu
       final overlayPaint = Paint()
-        ..color = Colors.black.withValues(alpha: 0.45);
+        ..color = Colors.black.withValues(alpha: 0.42);
       final maskPath = Path()
         ..addRect(Rect.fromLTWH(0, 0, size.width, size.height))
         ..addPath(quadPath, Offset.zero)
         ..fillType = PathFillType.evenOdd;
       canvas.drawPath(maskPath, overlayPaint);
 
-      // Viền xanh lá bám sát 4 cạnh phiếu
       final linePaint = Paint()
         ..color = Colors.greenAccent
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 3.0;
+        ..strokeWidth = 3.5;
       canvas.drawPath(quadPath, linePaint);
 
-      // Vẽ 4 ô vuông động bám đúng 4 ô vuông đen trên tờ bài làm
       final boxFill = Paint()
-        ..color = Colors.greenAccent.withValues(alpha: 0.28)
+        ..color = Colors.greenAccent.withValues(alpha: 0.30)
         ..style = PaintingStyle.fill;
       final boxStroke = Paint()
         ..color = Colors.greenAccent
         ..style = PaintingStyle.stroke
         ..strokeWidth = 3.0;
 
-      const double boxSize = 24.0;
+      const double boxSize = 26.0;
       for (final p in pts) {
         final rect = Rect.fromCenter(center: p, width: boxSize, height: boxSize);
         canvas.drawRect(rect, boxFill);
@@ -104,7 +110,7 @@ class _OmrGuidePainter extends CustomPainter {
       return;
     }
 
-    // Khung hướng dẫn mặc định khi chưa bắt đủ 4 góc
+    // Khung dẫn đường mờ
     final double frameWidth = size.width * 0.88;
     final double frameHeight = frameWidth * (297 / 210);
     final double maxH = size.height * 0.72;
@@ -118,29 +124,20 @@ class _OmrGuidePainter extends CustomPainter {
     );
 
     final Paint overlayPaint = Paint()
-      ..color = Colors.black.withValues(alpha: 0.55);
+      ..color = Colors.black.withValues(alpha: 0.48);
     final Path path = Path()
       ..addRect(Rect.fromLTWH(0, 0, size.width, size.height))
       ..addRRect(RRect.fromRectAndRadius(frameRect, const Radius.circular(8)))
       ..fillType = PathFillType.evenOdd;
     canvas.drawPath(path, overlayPaint);
 
-    final Paint borderPaint = Paint()
-      ..color = Colors.white.withValues(alpha: 0.5)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.2;
-    canvas.drawRRect(
-      RRect.fromRectAndRadius(frameRect, const Radius.circular(8)),
-      borderPaint,
-    );
-
     final Paint cornerPaint = Paint()
       ..color = Colors.white70
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 3.5
+      ..strokeWidth = 3.0
       ..strokeCap = StrokeCap.round;
 
-    const double len = 28.0;
+    const double len = 26.0;
     canvas.drawLine(frameRect.topLeft, frameRect.topLeft + const Offset(len, 0), cornerPaint);
     canvas.drawLine(frameRect.topLeft, frameRect.topLeft + const Offset(0, len), cornerPaint);
     canvas.drawLine(frameRect.topRight, frameRect.topRight + const Offset(-len, 0), cornerPaint);
@@ -150,25 +147,21 @@ class _OmrGuidePainter extends CustomPainter {
     canvas.drawLine(frameRect.bottomRight, frameRect.bottomRight + const Offset(-len, 0), cornerPaint);
     canvas.drawLine(frameRect.bottomRight, frameRect.bottomRight + const Offset(0, -len), cornerPaint);
 
-    final Paint markerPaint = Paint()
-      ..color = Colors.amberAccent.withValues(alpha: 0.8)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.8;
-
-    const double pad = 16.0;
-    const double markerSize = 14.0;
-    final List<Offset> markers = [
-      frameRect.topLeft + const Offset(pad, pad),
-      frameRect.topRight + const Offset(-pad - markerSize, pad),
-      frameRect.bottomLeft + const Offset(pad, -pad - markerSize),
-      frameRect.bottomRight + const Offset(-pad - markerSize, -pad - markerSize),
-    ];
-
-    for (final offset in markers) {
-      canvas.drawRect(
-        Rect.fromLTWH(offset.dx, offset.dy, markerSize, markerSize),
-        markerPaint,
-      );
+    // Vẽ tức thì các ô vuông màu vàng di động theo những ô vuông đen đã dò được (1..3 góc)
+    if (pts.isNotEmpty) {
+      final yellowFill = Paint()
+        ..color = Colors.amberAccent.withValues(alpha: 0.28)
+        ..style = PaintingStyle.fill;
+      final yellowStroke = Paint()
+        ..color = Colors.amberAccent
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3.0;
+      const double boxSize = 24.0;
+      for (final p in pts) {
+        final rect = Rect.fromCenter(center: p, width: boxSize, height: boxSize);
+        canvas.drawRect(rect, yellowFill);
+        canvas.drawRect(rect, yellowStroke);
+      }
     }
   }
 

@@ -137,7 +137,7 @@ class OmrEngine {
         'part2': part2,
         'part3': part3,
         'debugImagePath': debugPath,
-        'detectMode': '$detectMode + v14_bgra_rotate_and_part1_anchor',
+        'detectMode': '$detectMode + v15_live_yellow_green_autocapture',
       };
     } finally {
       src.dispose();
@@ -779,9 +779,9 @@ class OmrEngine {
     }
   }
 
-  /// Dò nhanh 4 ô vuông đen trực tiếp từ buffer BGRA8888 trên iOS bằng OpenCV C++
-  /// (tự động xoay 90 độ nếu CameraImage trả khung hình ngang).
-  /// Trả về danh sách các điểm chuẩn hóa (0..1) dò được (có thể 1..4 điểm).
+  /// Dò nhanh các ô vuông đen trực tiếp từ buffer BGRA8888 trên iOS bằng OpenCV C++.
+  /// Đã xử lý cắt padding bytesPerRow != width * 4 và tự xoay 90 độ nếu khung hình ngang.
+  /// Trả về danh sách các điểm chuẩn hóa (0..1) dò được (1..4 điểm) để vẽ ô vuông vàng/xanh di động.
   static List<List<double>> detectCornersFromBgra(
     dynamic bgraBytes,
     int width,
@@ -796,10 +796,23 @@ class OmrEngine {
     cv.Mat? thresh;
 
     try {
-      bgra = cv.Mat.fromList(height, width, cv.MatType.CV_8UC4, bgraBytes);
+      final int rowStride = width * 4;
+      if (bytesPerRow == rowStride) {
+        bgra = cv.Mat.fromList(height, width, cv.MatType.CV_8UC4, bgraBytes);
+      } else {
+        final compact = List<int>.filled(height * rowStride, 0);
+        for (int r = 0; r < height; r++) {
+          final srcStart = r * bytesPerRow;
+          final dstStart = r * rowStride;
+          for (int c = 0; c < rowStride; c++) {
+            compact[dstStart + c] = bgraBytes[srcStart + c];
+          }
+        }
+        bgra = cv.Mat.fromList(height, width, cv.MatType.CV_8UC4, compact);
+      }
+
       gray = cv.cvtColor(bgra, cv.COLOR_BGRA2GRAY);
 
-      // Nếu iOS trả khung hình ngang (width > height), tự xoay 90 độ theo chiều kim đồng hồ
       if (gray.cols > gray.rows) {
         rotated = cv.rotate(gray, cv.ROTATE_90_CLOCKWISE);
       } else {
@@ -825,12 +838,46 @@ class OmrEngine {
         10,
       );
 
-      final corners = _findCornerMarkers(thresh);
-      if (corners == null || corners.isEmpty) return [];
+      // Tìm tất cả ứng viên ô vuông đen ở các góc (kể cả khi mới thấy 1..3 ô)
+      final (contours, hierarchy) = cv.findContours(
+        thresh,
+        cv.RETR_EXTERNAL,
+        cv.CHAIN_APPROX_SIMPLE,
+      );
 
-      final sw = small.cols.toDouble();
-      final sh = small.rows.toDouble();
-      return corners
+      final int sw = small.cols;
+      final int sh = small.rows;
+      final double minArea = (sw * sh) * 0.00018;
+      final double maxArea = (sw * sh) * 0.018;
+
+      final List<cv.Point2f> candidates = [];
+      for (int i = 0; i < contours.length; i++) {
+        final cnt = contours[i];
+        final area = cv.contourArea(cnt);
+        if (area < minArea || area > maxArea) continue;
+
+        final rect = cv.boundingRect(cnt);
+        final aspect = rect.width / math.max(rect.height, 1);
+        if (aspect < 0.65 || aspect > 1.55) continue;
+
+        final extent = area / math.max(rect.width * rect.height, 1);
+        if (extent < 0.60) continue;
+
+        candidates.add(cv.Point2f(
+          rect.x + rect.width / 2.0,
+          rect.y + rect.height / 2.0,
+        ));
+      }
+
+      contours.dispose();
+      hierarchy.dispose();
+
+      if (candidates.isEmpty) return [];
+
+      final List<cv.Point2f> resultPts =
+          candidates.length >= 4 ? _orderPoints(candidates) : candidates;
+
+      return resultPts
           .map((p) => <double>[
                 (p.x / sw).clamp(0.0, 1.0),
                 (p.y / sh).clamp(0.0, 1.0),
