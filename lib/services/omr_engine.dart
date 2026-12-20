@@ -4,17 +4,25 @@ import 'package:opencv_dart/opencv_dart.dart' as cv;
 import 'package:path_provider/path_provider.dart';
 
 /// Bộ nhận diện phiếu trả lời trắc nghiệm QM 2025 - CV 1239 bằng OpenCV (opencv_dart).
-/// Phiên bản v8:
-/// 1. Tự động resize ảnh đầu vào về tối đa 1200px chiều rộng để tăng tốc xử lý trên iPhone.
-/// 2. Giữ quy trình 2 bước ổn định: Ưu tiên 4 ô vuông đen -> Dự phòng bắt mép giấy (paper_then_4_markers).
-/// 3. Tinh chỉnh lại tọa độ (startX, stepX, startY, stepY) khớp sát hơn với ảnh nắn phẳng paper_then_4_markers.
-/// 4. Giảm ngưỡng fillThreshold xuống 0.28 để bắt tốt cả vết tô bút chì hơi nhạt.
-/// 5. Xuất ảnh debug có vẽ vòng tròn xanh lá (và vòng tròn đỏ cho ô được chọn).
+/// Phiên bản v9 - Kiến trúc 5 bước nâng cao (Zone-based OMR):
+/// 1. Thu nhỏ ảnh đầu vào (maxInputWidth = 1200px) để tăng tốc độ xử lý trên iPhone.
+/// 2. Nắn phẳng toàn trang (ưu tiên 4 ô vuông đen -> dự phòng mép giấy paper_then_4_markers)
+///    và hỗ trợ chuẩn hóa cục bộ theo từng phân vùng.
+/// 3. Khử bóng đổ & chuẩn hóa độ tương phản bằng Morphological Closing (kernel 25x25)
+///    + divide + đảo ngược màu (nền = 0, nét tô = 0..255).
+/// 4. Tự động hít tâm ô tròn (Local Bubble Snapping) trong phạm vi an toàn +-4 px.
+/// 5. Chấm điểm theo độ chênh lệch tương đối (Relative Gap Scoring):
+///    đo cường độ trung bình trên lõi 75% bán kính, so sánh S1 > minFloor và S1 - S2 > minGap.
+/// 6. Xuất ảnh debug có vòng tròn xanh lá (và đỏ cho ô được chọn, vàng cho MULTI_MARK).
 class OmrEngine {
   static const int targetWidth = 1654;
   static const int targetHeight = 2339;
   static const int maxInputWidth = 1200;
-  static const double fillThreshold = 0.28;
+
+  // Ngưỡng cho Relative Gap Scoring (thang độ sáng 0..255 sau khi khử bóng và đảo màu)
+  static const double minFloor = 45.0;
+  static const double minGap = 35.0;
+  static const int snapRadiusPx = 4;
 
   static Future<Map<String, dynamic>> recognizeSheet(String imagePath) async {
     final file = File(imagePath);
@@ -27,7 +35,7 @@ class OmrEngine {
       throw Exception('Không thể đọc dữ liệu ảnh bằng OpenCV.');
     }
 
-    // Bước 0: Thu nhỏ ảnh camera (nếu quá lớn) để OpenCV xử lý nhanh trên iPhone
+    // Bước 0: Thu nhỏ ảnh camera (nếu quá lớn) để tăng tốc xử lý trên iPhone
     if (src.cols > maxInputWidth) {
       final scale = maxInputWidth / src.cols;
       final newH = (src.rows * scale).round();
@@ -39,8 +47,8 @@ class OmrEngine {
     cv.Mat? gray;
     cv.Mat? blur;
     cv.Mat? thresh;
-    cv.Mat? warped;
-    cv.Mat? warpedThresh;
+    cv.Mat? warpedGray;
+    cv.Mat? invNormalized;
     cv.Mat? debugMat;
 
     String detectMode = 'resize_fallback';
@@ -57,13 +65,12 @@ class OmrEngine {
         10,
       );
 
-      // Bước 1: Ưu tiên bắt 4 ô vuông đen ở 4 góc trong khung phiếu
-      var corners = _findCornerMarkers(thresh);
+      // Bước 1: Nắn phẳng khung phiếu (ưu tiên 4 ô vuông đen -> dự phòng mép giấy)
+      final corners = _findCornerMarkers(thresh);
       if (corners != null && corners.length == 4) {
-        warped = _fourPointWarp(gray, corners, targetWidth, targetHeight);
+        warpedGray = _fourPointWarp(gray, corners, targetWidth, targetHeight);
         detectMode = '4_markers';
       } else {
-        // Bước 2: Dự phòng - Tìm đường viền tứ giác lớn nhất của mép tờ giấy
         final paperQuad = _findPaperQuad(blur);
         if (paperQuad != null && paperQuad.length == 4) {
           final paperWarped =
@@ -79,7 +86,7 @@ class OmrEngine {
           );
           final innerCorners = _findCornerMarkers(pThresh);
           if (innerCorners != null && innerCorners.length == 4) {
-            warped = _fourPointWarp(
+            warpedGray = _fourPointWarp(
               paperWarped,
               innerCorners,
               targetWidth,
@@ -88,35 +95,29 @@ class OmrEngine {
             paperWarped.dispose();
             detectMode = 'paper_then_4_markers';
           } else {
-            warped = paperWarped;
+            warpedGray = paperWarped;
             detectMode = 'paper_edge_only';
           }
           pBlur.dispose();
           pThresh.dispose();
         } else {
-          // Nhánh cuối: resize toàn ảnh về kích thước chuẩn A4
-          warped = cv.resize(gray, (targetWidth, targetHeight));
+          warpedGray = cv.resize(gray, (targetWidth, targetHeight));
           detectMode = 'resize_fallback';
         }
       }
 
-      warpedThresh = cv.adaptiveThreshold(
-        warped,
-        255,
-        cv.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv.THRESH_BINARY_INV,
-        21,
-        10,
-      );
+      // Bước 2: Khử bóng đổ & chuẩn hóa độ tương phản nền giấy
+      invNormalized = _normalizeIllumination(warpedGray);
 
-      // Tạo ảnh debug màu từ ảnh đã nắn phẳng
-      debugMat = cv.cvtColor(warped, cv.COLOR_GRAY2BGR);
+      // Tạo ảnh debug màu từ ảnh xám đã nắn phẳng
+      debugMat = cv.cvtColor(warpedGray, cv.COLOR_GRAY2BGR);
 
-      final examCode = _readExamCode(warpedThresh, debugMat);
-      final sbd = _readSbd(warpedThresh, debugMat);
-      final part1 = _readPart1(warpedThresh, debugMat);
-      final part2 = _readPart2(warpedThresh, debugMat);
-      final part3 = _readPart3(warpedThresh, debugMat);
+      // Đọc 4 phân vùng: Header (Mã đề, SBD), Phần I, Phần II, Phần III
+      final examCode = _readExamCode(invNormalized, debugMat);
+      final sbd = _readSbd(invNormalized, debugMat);
+      final part1 = _readPart1(invNormalized, debugMat);
+      final part2 = _readPart2(invNormalized, debugMat);
+      final part3 = _readPart3(invNormalized, debugMat);
 
       // Lưu ảnh debug ra thư mục tạm
       final tempDir = await getTemporaryDirectory();
@@ -132,20 +133,131 @@ class OmrEngine {
         'part2': part2,
         'part3': part3,
         'debugImagePath': debugPath,
-        'detectMode': detectMode,
+        'detectMode': '$detectMode + v9_relative_gap',
       };
     } finally {
       src.dispose();
       gray?.dispose();
       blur?.dispose();
       thresh?.dispose();
-      warped?.dispose();
-      warpedThresh?.dispose();
+      warpedGray?.dispose();
+      invNormalized?.dispose();
       debugMat?.dispose();
     }
   }
 
-  /// Bước 2 dự phòng: Tìm đường viền tứ giác lớn nhất (mép tờ giấy trắng)
+  /// Bước 2: Khử bóng đổ bằng Morphological Closing (kernel 25x25) + divide + đảo màu (255 - norm)
+  static cv.Mat _normalizeIllumination(cv.Mat grayImg) {
+    final kernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, (25, 25));
+    final background = cv.morphologyEx(grayImg, cv.MORPH_CLOSE, kernel);
+    final normalized = cv.divide(grayImg, background, scale: 255.0);
+    final inverted = cv.bitwiseNOT(normalized);
+
+    kernel.dispose();
+    background.dispose();
+    normalized.dispose();
+    return inverted;
+  }
+
+  /// Bước 3 & 4: Tự động hít tâm ô tròn (giới hạn +-4 px) và đo cường độ trung bình trên lõi 75% bán kính
+  static double _measureBubbleScore(
+    cv.Mat invImg,
+    cv.Mat debugMat,
+    double normX,
+    double normY, {
+    double radiusNorm = 0.0085,
+  }) {
+    final int estX = (normX * invImg.cols).round();
+    final int estY = (normY * invImg.rows).round();
+    final int r = math.max((radiusNorm * invImg.cols).round(), 5);
+
+    // Local Bubble Snapping: Tìm trọng tâm cường độ trong vùng đệm nhỏ quanh (estX, estY)
+    int bestX = estX;
+    int bestY = estY;
+    final int sx1 = math.max(estX - snapRadiusPx, 0);
+    final int sy1 = math.max(estY - snapRadiusPx, 0);
+    final int sx2 = math.min(estX + snapRadiusPx + 1, invImg.cols);
+    final int sy2 = math.min(estY + snapRadiusPx + 1, invImg.rows);
+
+    if (sx2 > sx1 && sy2 > sy1) {
+      final snapRoi = invImg.region(cv.Rect(sx1, sy1, sx2 - sx1, sy2 - sy1));
+      final moments = cv.moments(snapRoi);
+      if (moments.m00 > 500) {
+        final int offsetX = (moments.m10 / moments.m00).round() - (sx2 - sx1) ~/ 2;
+        final int offsetY = (moments.m01 / moments.m00).round() - (sy2 - sy1) ~/ 2;
+        bestX = (estX + offsetX.clamp(-snapRadiusPx, snapRadiusPx))
+            .clamp(0, invImg.cols - 1);
+        bestY = (estY + offsetY.clamp(-snapRadiusPx, snapRadiusPx))
+            .clamp(0, invImg.rows - 1);
+      }
+      snapRoi.dispose();
+    }
+
+    // Vẽ vòng tròn xanh lá (BGR: 0, 255, 0) tại vị trí đã hít tâm
+    cv.circle(
+      debugMat,
+      cv.Point(bestX, bestY),
+      r,
+      cv.Scalar(0, 255, 0, 255),
+      thickness: 2,
+    );
+
+    // Đo cường độ trung bình trên lõi hình tròn 75% bán kính để loại bỏ viền in sẵn
+    final int innerR = math.max((r * 0.75).round(), 3);
+    final int x1 = math.max(bestX - innerR, 0);
+    final int y1 = math.max(bestY - innerR, 0);
+    final int x2 = math.min(bestX + innerR, invImg.cols - 1);
+    final int y2 = math.min(bestY + innerR, invImg.rows - 1);
+    if (x2 <= x1 || y2 <= y1) return 0.0;
+
+    final roi = invImg.region(cv.Rect(x1, y1, x2 - x1, y2 - y1));
+    final mask = cv.Mat.zeros(y2 - y1, x2 - x1, cv.MatType.CV_8UC1);
+    cv.circle(
+      mask,
+      cv.Point((x2 - x1) ~/ 2, (y2 - y1) ~/ 2),
+      innerR,
+      cv.Scalar(255, 255, 255, 255),
+      thickness: -1,
+    );
+
+    final meanScalar = cv.mean(roi, mask: mask);
+    final double score = meanScalar.val1;
+
+    roi.dispose();
+    mask.dispose();
+    return score;
+  }
+
+  /// Bước 4: Đánh giá nhóm chọn 1 đáp án dựa trên độ chênh lệch tương đối (Relative Gap Scoring)
+  static String? _evaluateSingleChoice(
+    List<double> scores,
+    List<String> labels, {
+    double floor = minFloor,
+    double gap = minGap,
+  }) {
+    if (scores.isEmpty) return null;
+    if (scores.length == 1) {
+      return scores[0] >= floor ? labels[0] : null;
+    }
+
+    final indices = List<int>.generate(scores.length, (i) => i);
+    indices.sort((a, b) => scores[b].compareTo(scores[a]));
+
+    final int bestIdx = indices[0];
+    final int secondIdx = indices[1];
+    final double bestScore = scores[bestIdx];
+    final double secondScore = scores[secondIdx];
+
+    if (bestScore < floor) {
+      return null; // Bỏ trống
+    }
+    if ((bestScore - secondScore) < gap && secondScore >= floor) {
+      return '?'; // MULTI_MARK: Tô đè 2 ô
+    }
+    return labels[bestIdx];
+  }
+
+  /// Tìm đường viền tứ giác lớn nhất (mép tờ giấy trắng)
   static List<cv.Point2f>? _findPaperQuad(cv.Mat blurGray) {
     final edges = cv.canny(blurGray, 50, 150);
     final (contours, hierarchy) = cv.findContours(
@@ -282,113 +394,101 @@ class OmrEngine {
     return warped;
   }
 
-  /// Tính tỉ lệ pixel vết tô và vẽ vòng tròn xanh lá lên ảnh debugMat
-  static double _bubbleFillRatio(
-    cv.Mat thresh,
+  /// Vẽ vòng tròn đỏ (chọn) hoặc vàng (MULTI_MARK) lên ảnh debug
+  static void _markDebugChoice(
     cv.Mat debugMat,
     double normX,
-    double normY, {
+    double normY,
+    bool isMulti, {
     double radiusNorm = 0.0085,
   }) {
-    final int cx = (normX * thresh.cols).round();
-    final int cy = (normY * thresh.rows).round();
-    final int r = math.max((radiusNorm * thresh.cols).round(), 4);
-
-    // Vẽ vòng tròn xanh lá (BGR: 0, 255, 0) tại vị trí đang quét
-    cv.circle(
-      debugMat,
-      cv.Point(cx, cy),
-      r,
-      cv.Scalar(0, 255, 0, 255),
-      thickness: 2,
-    );
-
-    final int x1 = math.max(cx - r, 0);
-    final int y1 = math.max(cy - r, 0);
-    final int x2 = math.min(cx + r, thresh.cols - 1);
-    final int y2 = math.min(cy + r, thresh.rows - 1);
-    if (x2 <= x1 || y2 <= y1) return 0.0;
-
-    final roi = thresh.region(cv.Rect(x1, y1, x2 - x1, y2 - y1));
-    final nonZero = cv.countNonZero(roi);
-    final total = (x2 - x1) * (y2 - y1);
-    roi.dispose();
-    final ratio = total > 0 ? nonZero / total : 0.0;
-
-    // Nếu vượt ngưỡng tô -> tô thêm vòng tròn đỏ dày bên trong để dễ thấy ô nào được chọn
-    if (ratio >= fillThreshold) {
-      cv.circle(
-        debugMat,
-        cv.Point(cx, cy),
-        math.max(r - 3, 2),
-        cv.Scalar(0, 0, 255, 255),
-        thickness: 2,
-      );
-    }
-
-    return ratio;
+    final int cx = (normX * debugMat.cols).round();
+    final int cy = (normY * debugMat.rows).round();
+    final int r = math.max((radiusNorm * debugMat.cols).round() - 2, 3);
+    final color = isMulti
+        ? cv.Scalar(0, 215, 255, 255) // Vàng cho MULTI_MARK
+        : cv.Scalar(0, 0, 255, 255); // Đỏ cho ô được chọn
+    cv.circle(debugMat, cv.Point(cx, cy), r, color, thickness: 3);
   }
 
-  /// Đọc 8. Mã đề (4 cột x 10 hàng số 0..9) - đã tinh chỉnh sang trái & lên trên
-  static String _readExamCode(cv.Mat thresh, cv.Mat debugMat) {
+  /// Đọc 8. Mã đề (4 cột x 10 hàng số 0..9)
+  static String _readExamCode(cv.Mat invImg, cv.Mat debugMat) {
     const double startX = 0.835;
     const double stepX = 0.0245;
     const double startY = 0.106;
     const double stepY = 0.024;
+    final labels = List<String>.generate(10, (i) => '$i');
 
     final buffer = StringBuffer();
     for (int col = 0; col < 4; col++) {
-      int bestDigit = -1;
-      double bestRatio = fillThreshold;
+      final scores = <double>[];
       for (int row = 0; row < 10; row++) {
-        final ratio = _bubbleFillRatio(
-          thresh,
+        scores.add(_measureBubbleScore(
+          invImg,
           debugMat,
           startX + col * stepX,
           startY + row * stepY,
           radiusNorm: 0.0075,
-        );
-        if (ratio > bestRatio) {
-          bestRatio = ratio;
-          bestDigit = row;
+        ));
+      }
+      final chosen = _evaluateSingleChoice(scores, labels);
+      if (chosen != null) {
+        buffer.write(chosen);
+        if (chosen != '?') {
+          final rowIdx = int.parse(chosen);
+          _markDebugChoice(
+            debugMat,
+            startX + col * stepX,
+            startY + rowIdx * stepY,
+            false,
+            radiusNorm: 0.0075,
+          );
         }
       }
-      if (bestDigit >= 0) buffer.write(bestDigit);
     }
     return buffer.toString();
   }
 
-  /// Đọc 7. Số báo danh (8 cột x 10 hàng số 0..9) - đã tinh chỉnh sang trái & lên trên
-  static String _readSbd(cv.Mat thresh, cv.Mat debugMat) {
+  /// Đọc 7. Số báo danh (8 cột x 10 hàng số 0..9)
+  static String _readSbd(cv.Mat invImg, cv.Mat debugMat) {
     const double startX = 0.612;
     const double stepX = 0.0238;
     const double startY = 0.106;
     const double stepY = 0.024;
+    final labels = List<String>.generate(10, (i) => '$i');
 
     final buffer = StringBuffer();
     for (int col = 0; col < 8; col++) {
-      int bestDigit = -1;
-      double bestRatio = fillThreshold;
+      final scores = <double>[];
       for (int row = 0; row < 10; row++) {
-        final ratio = _bubbleFillRatio(
-          thresh,
+        scores.add(_measureBubbleScore(
+          invImg,
           debugMat,
           startX + col * stepX,
           startY + row * stepY,
           radiusNorm: 0.0075,
-        );
-        if (ratio > bestRatio) {
-          bestRatio = ratio;
-          bestDigit = row;
+        ));
+      }
+      final chosen = _evaluateSingleChoice(scores, labels);
+      if (chosen != null) {
+        buffer.write(chosen);
+        if (chosen != '?') {
+          final rowIdx = int.parse(chosen);
+          _markDebugChoice(
+            debugMat,
+            startX + col * stepX,
+            startY + rowIdx * stepY,
+            false,
+            radiusNorm: 0.0075,
+          );
         }
       }
-      if (bestDigit >= 0) buffer.write(bestDigit);
     }
     return buffer.toString();
   }
 
-  /// Đọc PHẦN I (40 câu, 4 block x 10 câu x 4 đáp án A/B/C/D) - đã giảm blockStartX khoảng 0.025
-  static Map<String, String> _readPart1(cv.Mat thresh, cv.Mat debugMat) {
+  /// Đọc PHẦN I (40 câu, 4 block x 10 câu x 4 đáp án A/B/C/D)
+  static Map<String, String> _readPart1(cv.Mat invImg, cv.Mat debugMat) {
     const List<double> blockStartX = [0.068, 0.293, 0.518, 0.743];
     const double stepX = 0.045;
     const double startY = 0.368;
@@ -399,31 +499,35 @@ class OmrEngine {
     for (int b = 0; b < 4; b++) {
       for (int q = 0; q < 10; q++) {
         final int qNum = b * 10 + q + 1;
-        String? selected;
-        double bestRatio = fillThreshold;
-
+        final scores = <double>[];
         for (int opt = 0; opt < 4; opt++) {
-          final ratio = _bubbleFillRatio(
-            thresh,
+          scores.add(_measureBubbleScore(
+            invImg,
             debugMat,
             blockStartX[b] + opt * stepX,
             startY + q * stepY,
-          );
-          if (ratio > bestRatio) {
-            bestRatio = ratio;
-            selected = letters[opt];
-          }
+          ));
         }
-        if (selected != null) {
-          result['$qNum'] = selected;
+        final chosen = _evaluateSingleChoice(scores, letters);
+        if (chosen != null) {
+          result['$qNum'] = chosen;
+          if (chosen != '?') {
+            final optIdx = letters.indexOf(chosen);
+            _markDebugChoice(
+              debugMat,
+              blockStartX[b] + optIdx * stepX,
+              startY + q * stepY,
+              false,
+            );
+          }
         }
       }
     }
     return result;
   }
 
-  /// Đọc PHẦN II (8 câu Đúng / Sai, mỗi câu 4 ý a/b/c/d) - đã tinh chỉnh qStartX & startY
-  static Map<String, String> _readPart2(cv.Mat thresh, cv.Mat debugMat) {
+  /// Đọc PHẦN II (8 câu Đúng / Sai, mỗi câu 4 ý a/b/c/d)
+  static Map<String, String> _readPart2(cv.Mat invImg, cv.Mat debugMat) {
     const List<double> qStartX = [
       0.063, 0.170,
       0.290, 0.397,
@@ -439,26 +543,38 @@ class OmrEngine {
       final sb = StringBuffer();
       bool hasAnyMark = false;
       for (int item = 0; item < 4; item++) {
-        final double dRatio = _bubbleFillRatio(
-          thresh,
+        final double dScore = _measureBubbleScore(
+          invImg,
           debugMat,
           qStartX[q],
           startY + item * stepY,
         );
-        final double sRatio = _bubbleFillRatio(
-          thresh,
+        final double sScore = _measureBubbleScore(
+          invImg,
           debugMat,
           qStartX[q] + dsOffset,
           startY + item * stepY,
         );
-        if (dRatio >= fillThreshold && dRatio >= sRatio) {
+        final chosen = _evaluateSingleChoice([dScore, sScore], ['D', 'S']);
+        if (chosen == 'D') {
           sb.write('D');
           hasAnyMark = true;
-        } else if (sRatio >= fillThreshold && sRatio > dRatio) {
+          _markDebugChoice(debugMat, qStartX[q], startY + item * stepY, false);
+        } else if (chosen == 'S') {
           sb.write('S');
           hasAnyMark = true;
+          _markDebugChoice(
+            debugMat,
+            qStartX[q] + dsOffset,
+            startY + item * stepY,
+            false,
+          );
+        } else if (chosen == '?') {
+          sb.write('?');
+          hasAnyMark = true;
+          _markDebugChoice(debugMat, qStartX[q], startY + item * stepY, true);
         } else {
-          sb.write('S');
+          sb.write('-');
         }
       }
       if (hasAnyMark) {
@@ -468,8 +584,8 @@ class OmrEngine {
     return result;
   }
 
-  /// Đọc PHẦN III (6 câu trả lời ngắn, mỗi câu 4 cột) - đã tinh chỉnh qStartX & startY
-  static Map<String, String> _readPart3(cv.Mat thresh, cv.Mat debugMat) {
+  /// Đọc PHẦN III (6 câu trả lời ngắn, mỗi câu 4 cột)
+  static Map<String, String> _readPart3(cv.Mat invImg, cv.Mat debugMat) {
     const List<double> qStartX = [0.046, 0.202, 0.358, 0.514, 0.670, 0.826];
     const double colStepX = 0.0255;
     const double startY = 0.777;
@@ -480,40 +596,40 @@ class OmrEngine {
       final sb = StringBuffer();
       bool hasAny = false;
       for (int col = 0; col < 4; col++) {
-        String? ch;
-        double bestRatio = fillThreshold;
+        final scores = <double>[];
+        final labels = <String>[];
+        final coords = <(double, double)>[];
 
         if (col >= 1 && col <= 2) {
-          final dotRatio = _bubbleFillRatio(
-            thresh,
-            debugMat,
-            qStartX[q] + col * colStepX,
-            startY - rowStepY,
-            radiusNorm: 0.007,
-          );
-          if (dotRatio > bestRatio) {
-            bestRatio = dotRatio;
-            ch = '.';
-          }
+          final x = qStartX[q] + col * colStepX;
+          final y = startY - rowStepY;
+          scores.add(_measureBubbleScore(invImg, debugMat, x, y, radiusNorm: 0.007));
+          labels.add('.');
+          coords.add((x, y));
         }
 
         for (int digit = 0; digit < 10; digit++) {
-          final ratio = _bubbleFillRatio(
-            thresh,
-            debugMat,
-            qStartX[q] + col * colStepX,
-            startY + digit * rowStepY,
-            radiusNorm: 0.007,
-          );
-          if (ratio > bestRatio) {
-            bestRatio = ratio;
-            ch = '$digit';
-          }
+          final x = qStartX[q] + col * colStepX;
+          final y = startY + digit * rowStepY;
+          scores.add(_measureBubbleScore(invImg, debugMat, x, y, radiusNorm: 0.007));
+          labels.add('$digit');
+          coords.add((x, y));
         }
 
-        if (ch != null) {
-          sb.write(ch);
+        final chosen = _evaluateSingleChoice(scores, labels);
+        if (chosen != null) {
+          sb.write(chosen);
           hasAny = true;
+          if (chosen != '?') {
+            final idx = labels.indexOf(chosen);
+            _markDebugChoice(
+              debugMat,
+              coords[idx].$1,
+              coords[idx].$2,
+              false,
+              radiusNorm: 0.007,
+            );
+          }
         }
       }
       if (hasAny) {
