@@ -21,9 +21,9 @@ class OmrEngine {
   static const int maxInputWidth = 1200;
 
   // Ngưỡng cho Relative Gap Scoring (thang độ sáng 0..255 sau khi khử bóng và đảo màu)
-  static const double minFloor = 45.0;
-  static const double minGap = 35.0;
-  static const int snapRadiusPx = 4;
+  static const double minFloor = 28.0;
+  static const double minGap = 18.0;
+  static const int snapRadiusPx = 6;
 
   static Future<Map<String, dynamic>> recognizeSheet(String imagePath) async {
     final file = File(imagePath);
@@ -134,7 +134,7 @@ class OmrEngine {
         'part2': part2,
         'part3': part3,
         'debugImagePath': debugPath,
-        'detectMode': '$detectMode + v10_exact_pdf',
+        'detectMode': '$detectMode + v11_exact_pdf_tuned',
       };
     } finally {
       src.dispose();
@@ -204,7 +204,7 @@ class OmrEngine {
     );
 
     // Đo cường độ trung bình trên lõi hình tròn 75% bán kính để loại bỏ viền in sẵn
-    final int innerR = math.max((r * 0.75).round(), 3);
+    final int innerR = math.max((r * 0.82).round(), 3);
     final int x1 = math.max(bestX - innerR, 0);
     final int y1 = math.max(bestY - innerR, 0);
     final int x2 = math.min(bestX + innerR, invImg.cols - 1);
