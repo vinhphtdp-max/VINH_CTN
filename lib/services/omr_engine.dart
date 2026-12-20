@@ -137,7 +137,7 @@ class OmrEngine {
         'part2': part2,
         'part3': part3,
         'debugImagePath': debugPath,
-        'detectMode': '$detectMode + v17_strict_rect_manual_capture',
+        'detectMode': '$detectMode + v19_aligned_p1_p2_p3',
       };
     } finally {
       src.dispose();
@@ -667,8 +667,9 @@ class OmrEngine {
 
   /// Đọc PHẦN I (40 câu, 4 block x 10 câu x 4 đáp án A/B/C/D) - Có bù lệch cục bộ từ mốc đen đầu Phần I
   static Map<String, String> _readPart1(cv.Mat invImg, cv.Mat debugMat) {
-    final (dx, dy) = _findPart1AnchorOffset(invImg);
-    const List<double> blockStartX = [0.0879, 0.3230, 0.5575, 0.7930];
+    const double dx = 0.0;
+    const double dy = 0.0;
+    const List<double> blockStartX = [0.1029, 0.3380, 0.5725, 0.8080];
     const double stepX = 0.0468;
     const double startY = 0.3705;
     const double stepY = 0.0164;
@@ -708,16 +709,16 @@ class OmrEngine {
   /// Đọc PHẦN II (8 câu Đúng / Sai, mỗi câu 4 ý a/b/c/d) - Tọa độ chuẩn PDF
   static Map<String, String> _readPart2(cv.Mat invImg, cv.Mat debugMat) {
     const List<double> dCols = [
-      0.0877, 0.1829,
-      0.3238, 0.4178,
-      0.5580, 0.6536,
-      0.7938, 0.8879,
+      0.0757, 0.1749,
+      0.3198, 0.4158,
+      0.5600, 0.6576,
+      0.8018, 0.8999,
     ];
     const List<double> sCols = [
-      0.1348, 0.2288,
-      0.3706, 0.4645,
-      0.6049, 0.7004,
-      0.8410, 0.9350,
+      0.1228, 0.2208,
+      0.3666, 0.4625,
+      0.6069, 0.7044,
+      0.8490, 0.9470,
     ];
     const double startY = 0.6082;
     const double stepY = 0.0162;
@@ -760,9 +761,9 @@ class OmrEngine {
   /// Đọc PHẦN III (6 câu trả lời ngắn, mỗi câu 4 cột, 12 hàng gồm '-', ',', '0..9') - Tọa độ chuẩn PDF
   static Map<String, String> _readPart3(cv.Mat invImg, cv.Mat debugMat) {
     const List<double> qStartX = [
-      0.0804, 0.2304, 0.3803, 0.5306, 0.6821, 0.8320
+      0.0684, 0.2224, 0.3763, 0.5346, 0.6901, 0.8440
     ];
-    const double colStepX = 0.0325;
+    const double colStepX = 0.0328;
     const List<double> digitYs = [
       0.7888, 0.8053, 0.8224, 0.8395, 0.8557,
       0.8723, 0.8895, 0.9057, 0.9233, 0.9404,

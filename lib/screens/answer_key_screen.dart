@@ -638,11 +638,6 @@ class _AnswerKeyPreviewScreenState extends State<AnswerKeyPreviewScreen> {
             ),
             const SizedBox(height: 16),
             if (widget.debugImagePath != null && File(widget.debugImagePath!).existsSync()) ...[
-              Text(
-                'Ảnh nắn phẳng kiểm tra (Chế độ: ${widget.detectMode ?? "auto"}):',
-                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.black54),
-              ),
-              const SizedBox(height: 6),
               ClipRRect(
                 borderRadius: BorderRadius.circular(8),
                 child: Image.file(
